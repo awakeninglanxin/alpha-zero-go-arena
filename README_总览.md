@@ -339,3 +339,15 @@ POST /api/kids/reset                           # 清空进度
 - 新增：`server/pro_curriculum.py`、`server/pro_trainer.py`、`web/pro.js`、`tests/_ui_pro_test.cjs`
 - 修改：`server/kids.py`（可插课程模块、续做/复习、幂等计星、quiz 配图、`/api/kids|pro` 通用 handle）、`server/app.py`（`GO_DATA_DIR`、PRO 路由、`GO_NO_BROWSER`）、`web/index.html`、`web/app.js`、`web/kids.js`、`web/style.css`、`tests/test_all.py`、`tests/_ui_test.cjs`
 - 验收：`tests/test_all.py` **129/129**（含专业课程 7 题合法 + 30 题自动通关 90★ + 续做/复习不重复计星 + 少儿配对/续做）；`tests/_ui_test.cjs` **28/28**；`tests/_ui_pro_test.cjs` **20/20**（专业总纲 / 征子三步 / 概念题配图 / 刷新不重置 / 自动续做 / 少儿题目位置+配图 / 1100px 窄屏 / 默认全勾）。截图 `tests/_pro1_*.png`。
+
+## 十四、2026-12-20 续：KataGo 教师蒸馏出 9 路权重（models/latest_9.pt）
+
+| 阶段 | 结果 |
+|---|---|
+| 云端采集 | AutoDL RTX 4090D：KataGo 1.19 CUDA + b18 教师，9 路 150 局 160 visits → 10,984 样本 / 6 分片 / 0 错误 / 877.6s |
+| 蒸馏 v1（无增广） | 30 epoch / 75s：val top-1 32.4%、KL 1.685、CE 3.064；对局 0:3 负于启发式先验（10k 样本过拟合） |
+| 蒸馏 v2（8 对称增广） | 80 epoch / 182s：**val top-1 49.7%、KL 0.937、CE 2.316、value MSE 0.034、符号准确率 98.2%** |
+| 对局 | v2 对启发式先验（9 路 48 visits，随机开局 4 手，8 局）：**5 胜 3 负（62.5%，Wilson 95% [30.6%, 86.3%]）**，手数 82–162 |
+| 落地 | `models/latest_9.pt`（1.9MB，6 残差块 / 64 通道 / 蒸馏自 kata1-b18c384nbt）；`Net(n=9)` 自动走 torch；CPU 单张 3.8ms、batch8 18.5ms，9 路讲解约 0.9s/次 |
+| 修复 | ① `network.py` torch 推理张量形状（`(6,n²)` → `(B,6,n,n)`），旧代码在有权重时会直接崩；② `train_distill.py` 真复制 best 到 `models/`，新增 `--augment 1` 对称增广；③ `predict_batch` 一致性测试容差改 1e-5（torch 批卷积浮点差 ~1e-6） |
+| 复现 | `docs/GPU蒸馏_环境配置_AutoDL.md` §七；基准 `tests/_bench_torch.py`；`tests/_bench_mcts.py` 固定 heuristic 保证搜索消融可比 |

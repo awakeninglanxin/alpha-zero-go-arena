@@ -121,7 +121,7 @@ def bench_quiesce(board, visits=160, kw=None):
 
     features.quiesce = wrapped
     try:
-        m = MCTS(Net(n=board.n), **(kw or NEW_KW))
+        m = MCTS(Net(n=board.n, mode="heuristic"), **(kw or NEW_KW))
         m.search(board.clone(), visits=visits)
     finally:
         features.quiesce = orig
@@ -169,7 +169,7 @@ def play_match(net, games=40, visits=64, n=9):
 
 def gpu_bench(n=9, visits=160):
     """有 torch+cuda 时：对比 batch=1 与 batch=8/16 的 visits/s（同一网络、同一盘面）。"""
-    net = Net(n=n)
+    net = Net(n=n, mode="heuristic")   # 消融基准固定用启发式先验，避免权重变化干扰
     try:
         net.ensure_torch(n, channels=64, blocks=4, device="cuda")
     except Exception as e:
@@ -216,7 +216,7 @@ def main():
     except Exception:
         res["cuda_available"] = False
 
-    net = Net(n=args.size)
+    net = Net(n=args.size, mode="heuristic")
     board = fixed_board(args.size)
     print("== 1. 速度（9 路固定局面 visits=%d）==" % args.visits, flush=True)
     old_t, old_v = bench_speed(net, OLD_KW, board, args.visits)

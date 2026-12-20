@@ -181,8 +181,10 @@ class Net:
         _, lead, ownership = features.evaluate(board)
         if self.torch_net is not None:
             with torch.no_grad():
+                # planes() 返回 (6, n*n) 扁平表；卷积网要 (B, 6, n, n)
                 pl = planes(board)
-                x = torch.tensor([pl], dtype=torch.float32, device=self.device)
+                x = torch.tensor(pl, dtype=torch.float32, device=self.device).reshape(
+                    1, INPUT_CHANNELS, board.n, board.n)
                 logits, v = self.torch_net(x)
                 p = torch.softmax(logits[0], dim=0).tolist()
                 vb = float(v[0].item())
@@ -204,7 +206,9 @@ class Net:
         if self.torch_net is not None:
             with torch.no_grad():
                 arr = [planes(b) for b in boards]
-                x = torch.tensor(arr, dtype=torch.float32, device=self.device)
+                n = boards[0].n
+                x = torch.tensor(arr, dtype=torch.float32, device=self.device).reshape(
+                    len(boards), INPUT_CHANNELS, n, n)
                 logits, v = self.torch_net(x)
                 ps = torch.softmax(logits, dim=1).tolist()
                 vs = v.reshape(-1).tolist()
@@ -272,7 +276,8 @@ class Net:
             random.shuffle(samples)
             for k in range(0, len(samples), batch):
                 chunk = samples[k:k + batch]
-                x = torch.tensor([s[0] for s in chunk], dtype=torch.float32, device=self.device)
+                x = torch.tensor([s[0] for s in chunk], dtype=torch.float32,
+                                 device=self.device).reshape(len(chunk), INPUT_CHANNELS, self.n, self.n)
                 pi = torch.tensor([s[1] for s in chunk], dtype=torch.float32, device=self.device)
                 z = torch.tensor([s[2] for s in chunk], dtype=torch.float32, device=self.device)
                 logits, v = net(x)

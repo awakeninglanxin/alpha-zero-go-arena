@@ -200,3 +200,36 @@ python server/selfplay.py \
 3. **显存不足** → 调小 `analysis_local.cfg` 的 `nnMaxBatchSize`（如 8），或 `train_distill.py --batch 256`。
 4. **`--concurrency` 开太高反而慢** → 保持 `concurrency ≈ numAnalysisThreads`，GPU 批处理才吃满。
 5. **本机没有 GPU** → 一切照旧：对弈台自动 `backend: cpu`、难度档访问数不变；GPU 字段为 false 属正常。
+
+---
+
+## 七、2026-12-20 实测记录（AutoDL RTX 4090D 24GB）
+
+### 7.1 采集（KataGo b18 教师，9 路）
+
+| 项 | 值 |
+|---|---|
+| 命令 | `train/collect_distill.py --size 9 --games 150 --visits 160 --concurrency 4 --katago third_party/katago_gpu/squashfs-root/AppRun --config analysis_gpu4.cfg --model models/teacher_b18.bin.gz --shard-size 2000` |
+| 结果 | **150 局 / 10,984 样本 / 6 个分片 / errors 0 / 877.6 s**（约 5.8 s 一局） |
+| 目标 | `target=blend, blend_visits=0.35, temp_moves=10, komi=6.5` |
+| 备注 | KataGo 1.19.0 CUDA 版下载后是 AppImage，需 `./katago --appimage-extract` 后用 `squashfs-root/AppRun`；4 并发 + `numAnalysisThreads=4, numSearchThreadsPerAnalysisThread=4` 最快（8 并发反而慢） |
+
+### 7.2 蒸馏训练：v1（无增广）vs v2（8 对称增广）
+
+| 版本 | 数据增广 | epochs / steps | 用时 | val policy CE | val top-1 | val KL→教师 | val value MSE | 价值符号准确率 |
+|---|---|---|---|---|---|---|---|---|
+| v1 | 无 | 30 / 630 | 75 s | 3.064 | 32.4% | 1.685 | 0.023 | 97.8% |
+| **v2** | **8 对称（翻转×转置）** | **80 / 1680** | **182 s** | **2.316** | **49.7%** | **0.937** | **0.034** | **98.2%** |
+
+- v1 只有 10,435 条训练样本而模型 46.6 万参数 → 严重过拟合（train CE 1.56 / val CE 3.06）；v2 加 8 倍对称增广后 val top-1 从 32.4% → 49.7%，KL 减半。
+- 对局验证（`tests/_bench_torch.py`，9 路，每局随机开局 4 手，双方 48 visits，`batch=8/quiesce=1/fpu=0.2/reuse_tree`）：
+  - v1：0 胜 3 负（提前终止，盘差 −43.5 / −32.5 / −43.5）
+  - **v2：5 胜 3 负**（62.5%，Wilson 95% [30.6%, 86.3%]），手数 82–162，盘差 −13.5 ~ +22.5，均正常收束到收完官子。
+- 结论：对称增广是小样本蒸馏的关键；当前 10k 样本规模下仍属"能下"的水平，若要更强需继续扩采（建议 ≥ 50k 样本）并用 v2 权重 `--init` 续训。
+
+### 7.3 顺带修复的两个坑
+
+1. **`engine/network.py` torch 推理形状 bug**：`planes(board)` 返回 `(6, n*n)` 扁平表，旧代码 `torch.tensor([pl])` 得到 `(1, 6, 81)`，卷积直接报 `expected input to have 6 channels`。此前本地无权重从未走过 torch 分支，所以一直没暴露。已在 `predict` / `predict_batch` / `train_step` 三处统一 reshape 为 `(B, 6, n, n)`，并实测单张推理 3.8 ms、batch=8 18.5 ms（CPU）。
+2. **`train/train_distill.py` 的 `[done]` 只打印 copy 不真复制**：现在真把 `best_<n>.pt` 复制到 `models/latest_<n>.pt`；新增 `--augment 1`（默认开）做 8 种棋盘对称增广（planes 与 policy 同步变换，pass 列不动）。
+
+> 消融基准 `tests/_bench_mcts.py` 已固定 `Net(mode="heuristic")`，避免权重变化污染 P0 搜索升级的前后对比；权重对比请用 `tests/_bench_torch.py`。

@@ -1,0 +1,80 @@
+{
+ "games": 8,
+ "visits": 48,
+ "size": 9,
+ "win_torch": 5,
+ "win_heur": 3,
+ "draws": 0,
+ "details": [
+  {
+   "game": 1,
+   "torch_black": true,
+   "plies": 82,
+   "lead_black": -3.5,
+   "torch_win": false,
+   "elapsed": 15.5
+  },
+  {
+   "game": 2,
+   "torch_black": false,
+   "plies": 87,
+   "lead_black": 1.5,
+   "torch_win": false,
+   "elapsed": 35.3
+  },
+  {
+   "game": 3,
+   "torch_black": true,
+   "plies": 152,
+   "lead_black": 22.5,
+   "torch_win": true,
+   "elapsed": 68.5
+  },
+  {
+   "game": 4,
+   "torch_black": false,
+   "plies": 91,
+   "lead_black": 9.5,
+   "torch_win": false,
+   "elapsed": 87.8
+  },
+  {
+   "game": 5,
+   "torch_black": true,
+   "plies": 118,
+   "lead_black": 12.5,
+   "torch_win": true,
+   "elapsed": 114.4
+  },
+  {
+   "game": 6,
+   "torch_black": false,
+   "plies": 129,
+   "lead_black": -11.5,
+   "torch_win": true,
+   "elapsed": 138.6
+  },
+  {
+   "game": 7,
+   "torch_black": true,
+   "plies": 162,
+   "lead_black": 4.5,
+   "torch_win": true,
+   "elapsed": 150.8
+  },
+  {
+   "game": 8,
+   "torch_black": false,
+   "plies": 119,
+   "lead_black": -13.5,
+   "torch_win": true,
+   "elapsed": 175.8
+  }
+ ],
+ "winrate_torch": 0.625,
+ "wilson95": [
+  0.306,
+  0.863
+ ],
+ "seconds": 175.8
+}

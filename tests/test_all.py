@@ -788,8 +788,9 @@ def test_search_and_tactics_v2():
     bt = net.predict_batch([b, b2])
     pe = max(abs(x - y) for x, y in zip(one[0], bt[0][0]))
     ve = abs(one[1] - bt[0][1])
-    ok("predict_batch 与逐张 predict 一致（误差 < 1e-9）",
-       pe < 1e-9 and ve < 1e-9 and max(abs(x - y) for x, y in zip(net.predict(b2)[0], bt[1][0])) < 1e-9,
+    # torch 批处理卷积与单张卷积存在浮点归约顺序差（实测 ~1e-6），阈值取 1e-5
+    ok("predict_batch 与逐张 predict 一致（误差 < 1e-5）",
+       pe < 1e-5 and ve < 1e-5 and max(abs(x - y) for x, y in zip(net.predict(b2)[0], bt[1][0])) < 1e-5,
        f"p_err={pe:.2e} v_err={ve:.2e}")
 
     # 9.2 批处理搜索：访问数守恒 / 合法子节点 / Q 与 W/N 一致（虚拟损失已完整还原）

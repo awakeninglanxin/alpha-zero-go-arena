@@ -86,19 +86,51 @@ def load_shards(shards, n, max_samples=0, seed=0, log=print):
     return x, pi, v
 
 
+def dihedral_batch(x, pi, n):
+    """8 种棋盘对称（横/竖翻转 × 转置）随机增广：planes 与 policy 同步变换，pass 列不动。"""
+    B = x.shape[0]
+    k = torch.randint(0, 8, (B,), device=x.device)
+    xo = torch.empty_like(x)
+    po = torch.empty_like(pi)
+    pgrid = pi[:, :n * n].reshape(B, n, n)
+    for t in range(8):
+        sel = (k == t).nonzero(as_tuple=True)[0]
+        if sel.numel() == 0:
+            continue
+        xs = x[sel]
+        ps = pgrid[sel].clone()
+        if t & 1:                                  # 左右翻转（x）
+            xs = torch.flip(xs, dims=[3])
+            ps = torch.flip(ps, dims=[2])
+        if t & 2:                                  # 上下翻转（y）
+            xs = torch.flip(xs, dims=[2])
+            ps = torch.flip(ps, dims=[1])
+        if t & 4:                                  # 转置（x↔y）
+            xs = xs.transpose(2, 3).contiguous()
+            ps = ps.transpose(1, 2).contiguous()
+        xo[sel] = xs
+        po[sel, :n * n] = ps.reshape(-1, n * n)
+    po[:, n * n:] = pi[:, n * n:]
+    return xo, po
+
+
 class Tensors:
     def __init__(self, x, pi, v):
         self.x = torch.from_numpy(np.ascontiguousarray(x)).float().div_(4.0)
         self.pi = torch.from_numpy(np.ascontiguousarray(pi)).float()
         self.v = torch.from_numpy(np.ascontiguousarray(v)).float()
+        self.n = int(self.x.shape[-1])
 
     def __len__(self):
         return len(self.v)
 
-    def batch(self, idx, device):
-        return (self.x[idx].to(device, non_blocking=True),
-                self.pi[idx].to(device, non_blocking=True),
-                self.v[idx].to(device, non_blocking=True))
+    def batch(self, idx, device, augment=False):
+        x = self.x[idx].to(device, non_blocking=True)
+        pi = self.pi[idx].to(device, non_blocking=True)
+        v = self.v[idx].to(device, non_blocking=True)
+        if augment:
+            x, pi = dihedral_batch(x, pi, self.n)
+        return x, pi, v
 
 
 # ---------------------------------------------------------------- 评估
@@ -184,6 +216,7 @@ def main():
     ap.add_argument("--init", type=str, default="", help="从已有权重继续训练")
     ap.add_argument("--eval-only", type=str, default="", help="只评估指定权重")
     ap.add_argument("--max-steps", type=int, default=0, help="调试用：每 epoch 最多这么多步")
+    ap.add_argument("--augment", type=int, default=1, help="8 种棋盘对称增广（默认开；小数据防过拟合）")
     a = ap.parse_args()
 
     if a.device == "auto":
@@ -262,7 +295,7 @@ def main():
                 idx = order[lo:hi]
                 if len(idx) < 2 and len(train_t) >= 2:
                     continue
-                xb, pib, vb = train_t.batch(idx, device)
+                xb, pib, vb = train_t.batch(idx, device, augment=bool(a.augment))
                 if a.label_smooth > 0:
                     eps = a.label_smooth
                     pib = pib * (1.0 - eps) + eps / pib.shape[1]
@@ -314,9 +347,17 @@ def main():
                 save_ckpt(os.path.join(a.out_dir, f"best_{a.size}.pt"), net, a.size, a, epoch, rec)
             save_ckpt(os.path.join(a.out_dir, f"latest_{a.size}.pt"), net, a.size, a, epoch, rec)
 
-    print(f"[done] {time.time() - t0:.0f}s | best={best_metric:.4f} | "
-          f"copy {os.path.join(a.out_dir, f'latest_{a.size}.pt')} -> models/latest_{a.size}.pt",
-          flush=True)
+    src_best = os.path.join(a.out_dir, f"best_{a.size}.pt")
+    src = src_best if os.path.isfile(src_best) else os.path.join(a.out_dir, f"latest_{a.size}.pt")
+    dst = os.path.join(ROOT, "models", f"latest_{a.size}.pt")
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        import shutil
+        shutil.copyfile(src, dst)
+        copied = f"best -> {dst} ({os.path.getsize(dst)} bytes)"
+    except Exception as e:
+        copied = f"复制失败：{type(e).__name__}: {e}"
+    print(f"[done] {time.time() - t0:.0f}s | best={best_metric:.4f} | {copied}", flush=True)
 
 
 if __name__ == "__main__":
