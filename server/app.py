@@ -48,28 +48,88 @@ from engine import (                                    # noqa: E402
 )
 from kids import KidsTrainer                              # noqa: E402
 from pro_trainer import ProTrainer                        # noqa: E402
+from engine.remote_gpu import (                           # noqa: E402
+    GpuSshConfig, RemoteKataGoBridge,
+    test_connection as gpu_ssh_test, HAS_PARAMIKO,
+)
 
-# ---------------------------------------------------------------- GPU 探测（一次，启动时）
+# 进度目录：默认 <项目>/data；测试/多实例可用 GO_DATA_DIR 隔离，避免测试把真实进度清掉
+DATA_DIR = os.environ.get("GO_DATA_DIR") or os.path.join(ROOT, "data")
+
+# ---------------------------------------------------------------- GPU 探测（本机 + 云端 SSH）
 GPU = compute.detect_gpu()
+LOCAL_GPU = dict(GPU)
+GPU_SSH = GpuSshConfig(os.path.join(DATA_DIR, "gpu_ssh.json"))
+GPU_SSH_LOCK = threading.Lock()
+REMOTE_GPU = {"ok": False, "bridge": None, "gpuName": "", "host": "", "port": 0,
+              "user": "", "error": "", "latencyMs": 0}
 CFG.setdefault("gpu", {}).update({
     "available": bool(GPU.get("available")),
     "name": GPU.get("name", ""),
     "backend": GPU.get("backend", "cpu"),
+    "remote": False,
     "torch_cuda": bool(GPU.get("torch_cuda")),
     "katago_gpu_exe": GPU.get("katago_gpu_exe", ""),
 })
 _GPU_MULT = float(CFG["gpu"].get("visitMultiplier", 3))
 _AN_MULT = float(CFG["gpu"].get("analysisMultiplier", 3))
-for _lv in CFG["difficulty"]["levels"]:
-    _lv["gpuVisits"] = (int(round(int(_lv["visits"]) * _GPU_MULT))
-                        if GPU.get("available") else int(_lv["visits"]))
-for _dp in CFG["analysis"]["levels"]:
-    _dp["gpuVisits"] = (int(round(int(_dp["visits"]) * _AN_MULT))
-                        if GPU.get("available") else int(_dp["visits"]))
+
+
+def _remote_on():
+    b = REMOTE_GPU.get("bridge")
+    return bool(REMOTE_GPU.get("ok") and b is not None and b.available())
+
+
+def _sync_gpu_cfg():
+    """把当前生效算力（本机 GPU 或远端 SSH GPU）同步进 CFG，前端据此显示访问数与倍率。"""
+    if _remote_on():
+        CFG["gpu"].update(available=True, remote=True,
+                          name=REMOTE_GPU.get("gpuName") or "Remote GPU",
+                          backend="remote-katago")
+    else:
+        CFG["gpu"].update(available=bool(LOCAL_GPU.get("available")), remote=False,
+                          name=LOCAL_GPU.get("name", ""),
+                          backend=LOCAL_GPU.get("backend", "cpu"))
+    on = bool(CFG["gpu"].get("available"))
+    for _lv in CFG["difficulty"]["levels"]:
+        _lv["gpuVisits"] = (int(round(int(_lv["visits"]) * _GPU_MULT))
+                            if on else int(_lv["visits"]))
+    for _dp in CFG["analysis"]["levels"]:
+        _dp["gpuVisits"] = (int(round(int(_dp["visits"]) * _AN_MULT))
+                            if on else int(_dp["visits"]))
+
+
+_sync_gpu_cfg()
 
 
 def _gpu_on():
-    return bool(GPU.get("available"))
+    return bool(_remote_on() or LOCAL_GPU.get("available"))
+
+
+def _remote_cap():
+    return int(CFG.get("gpu", {}).get("remoteMaxVisits", 3000))
+
+
+def _gpu_status():
+    cfg = GPU_SSH.public()
+    b = REMOTE_GPU.get("bridge")
+    return {
+        "enabled": bool(GPU_SSH.enabled),
+        "configured": bool(cfg.get("host") and cfg.get("hasPassword")),
+        "connected": _remote_on(),
+        "gpuName": REMOTE_GPU.get("gpuName") or (getattr(b, "gpu_name", "") if b else ""),
+        "host": GPU_SSH.data.get("host", ""),
+        "port": GPU_SSH.data.get("port", 22),
+        "user": GPU_SSH.data.get("user", ""),
+        "error": REMOTE_GPU.get("error", ""),
+        "latencyMs": int(getattr(b, "last_latency_ms", 0) or REMOTE_GPU.get("latencyMs", 0)) if _remote_on() else 0,
+        "hasParamiko": HAS_PARAMIKO,
+    }
+
+
+def _gpu_payload():
+    return {"ok": True, "config": GPU_SSH.public(), "status": _gpu_status(),
+            "engine": ARENA.engine_info(), "gpu": CFG.get("gpu", {})}
 
 
 def _norm_handicap(n, value):
@@ -189,21 +249,67 @@ class Arena:
         self.builtin = BuiltinEngine(self.net, mcts_kwargs=_mk)
         self.mcts = MCTS(self.net, **_mk)
         self.katago = None
+        self.katago_remote = False
         self.katago_reason = ""
+        self.remote_error = ""
         self._init_katago()
+        _sync_gpu_cfg()               # 启动即连上云端 GPU 时，同步 CFG.gpu（前端档位显示/倍率）
         self.board = GoBoard(CFG["defaultSize"], CFG["defaultKomi"], "chinese")
 
     # ---------------------------------------------------------- 引擎
     def _init_katago(self):
+        """优先云端 GPU（SSH 已启用且账号齐全）→ 失败回落本机 KataGo → 再失败回落内置引擎。"""
+        REMOTE_GPU.update(ok=False, bridge=None, gpuName="", error="", latencyMs=0)
+        self.remote_error = ""
+        if GPU_SSH.enabled and GPU_SSH.has_credentials():
+            try:
+                k = RemoteKataGoBridge(GPU_SSH.conn())
+                if k.available():
+                    self.katago = k
+                    self.katago_remote = True
+                    self.katago_reason = "已就绪（云端 GPU · SSH）"
+                    REMOTE_GPU.update(ok=True, bridge=k, gpuName=k.gpu_name,
+                                      host=GPU_SSH.data.get("host", ""),
+                                      port=GPU_SSH.data.get("port", 22),
+                                      user=GPU_SSH.data.get("user", ""),
+                                      error="", latencyMs=0)
+                    return
+                self.remote_error = k.reason or "云端 KataGo 未就绪"
+                try:
+                    k.close()
+                except Exception:
+                    pass
+            except Exception as e:
+                self.remote_error = f"云端 GPU 连接失败：{type(e).__name__}: {e}"
+            REMOTE_GPU["error"] = self.remote_error
         try:
             k = KataGoBridge()
             if k.available():
                 self.katago = k
-                self.katago_reason = "已就绪"
+                self.katago_remote = False
+                if self.remote_error:
+                    self.katago_reason = f"云端不可用已回落本机 KataGo（{self.remote_error}）"
+                else:
+                    self.katago_reason = "已就绪（本机）"
             else:
                 self.katago_reason = k.reason or "未知原因"
         except Exception as e:
             self.katago_reason = f"{type(e).__name__}: {e}"
+
+    def reload_engine(self):
+        """SSH 配置变更后重连：先关旧引擎，再按新配置初始化。"""
+        old = self.katago
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        self.katago = None
+        self.katago_remote = False
+        self.katago_reason = ""
+        self._init_katago()
+        _sync_gpu_cfg()
+        return self.engine_info()
 
     def active_engine(self):
         if self.engine_mode == "builtin":
@@ -220,22 +326,31 @@ class Arena:
         try:
             if e is self.katago:
                 label = getattr(e, "version", "KataGo")
-                net_note = "CUDA GPU" if getattr(e, "gpu_backend", False) else "Eigen CPU"
-                detail = (f"6-block 小网络 · {net_note} · 胜率口径 "
-                          f"{getattr(e, 'winrates_as', '?')}")
+                if self.katago_remote:
+                    detail = (f"{getattr(e, 'model_name', 'KataGo net')} · CUDA(GPU) · SSH 常驻分析 · "
+                              f"胜率口径 {getattr(e, 'winrates_as', '?')}")
+                else:
+                    net_note = "CUDA GPU" if getattr(e, "gpu_backend", False) else "Eigen CPU"
+                    detail = (f"6-block 小网络 · {net_note} · 胜率口径 "
+                              f"{getattr(e, 'winrates_as', '?')}")
             else:
                 label, detail = e.label()
         except Exception:
             label, detail = ("内置 AlphaZero 引擎", "")
+        gname = (REMOTE_GPU.get("gpuName") if _remote_on() else LOCAL_GPU.get("name", ""))
         return {"engine": "katago" if e is self.katago else "builtin",
                 "label": label, "detail": detail,
                 "mode": self.engine_mode,
+                "remote": bool(self.katago_remote and e is self.katago),
                 "katagoAvailable": bool(self.katago and self.katago.available()),
                 "katagoReason": self.katago_reason,
-                "gpu": {"available": _gpu_on(), "name": GPU.get("name", ""),
-                        "backend": GPU.get("backend", "cpu"),
+                "remoteError": self.remote_error,
+                "ssh": _gpu_status(),
+                "gpu": {"available": _gpu_on(), "name": gname,
+                        "backend": CFG["gpu"].get("backend", "cpu"),
+                        "remote": bool(_remote_on()),
                         "katagoGpu": bool(getattr(self.katago, "gpu_backend", False)),
-                        "torchCuda": bool(GPU.get("torch_cuda")),
+                        "torchCuda": bool(LOCAL_GPU.get("torch_cuda")),
                         "visitMultiplier": _GPU_MULT if _gpu_on() else 1}}
 
     # ---------------------------------------------------------- 对局
@@ -313,7 +428,8 @@ class Arena:
         try:
             ranked, normal = [], b.pass_index
             if eng is self.katago:
-                visits = max(80, min(int(lv["visits"]), 1600 if _gpu_on() else 400))
+                cap = _remote_cap() if self.katago_remote else (1600 if _gpu_on() else 400)
+                visits = max(80, min(int(lv["visits"]), cap))
                 raw = eng.analyze(b.clone(), visits=visits)
                 ranked = [(m["move"], m["visits"]) for m in raw["moves"] if m["move"] < b.pass_index]
                 ranked.sort(key=lambda kv: kv[1], reverse=True)
@@ -412,7 +528,7 @@ class Arena:
     def _opp_visits(self, lv, eng, n):
         """当前难度档 AI 实际会用的访问数（与 ai_move 里的上限一致）。"""
         if eng is self.katago:
-            cap = 1600 if _gpu_on() else 400
+            cap = _remote_cap() if self.katago_remote else (1600 if _gpu_on() else 400)
             return max(80, min(int(lv["visits"]), cap))
         return min(int(lv["visits"]), _builtin_cap(n))
 
@@ -507,8 +623,6 @@ class Arena:
 
 
 ARENA = Arena()
-# 进度目录：默认 <项目>/data；测试/多实例可用 GO_DATA_DIR 隔离，避免测试把真实进度清掉
-DATA_DIR = os.environ.get("GO_DATA_DIR") or os.path.join(ROOT, "data")
 KIDS = KidsTrainer(data_path=os.path.join(DATA_DIR, "kids_progress.json"))
 PRO = ProTrainer(data_path=os.path.join(DATA_DIR, "pro_progress.json"))
 
@@ -592,6 +706,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, KIDS.handle(p, {}))
         if p == "/api/pro/curriculum" or p == "/api/pro/progress":
             return self._send(200, PRO.handle(p, {}))
+        if p == "/api/gpu/ssh":
+            return self._send(200, _gpu_payload())
         return self._static(p)
 
     def do_POST(self):
@@ -605,6 +721,24 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/pro/"):
             try:
                 return self._send(200, PRO.handle(p, d))
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        if p == "/api/gpu/ssh/test":
+            try:
+                with GPU_SSH_LOCK:
+                    cand = GPU_SSH.candidate(d)
+                res = gpu_ssh_test(cand, timeout=15)
+                return self._send(200, res)
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        if p == "/api/gpu/ssh":
+            try:
+                with GPU_SSH_LOCK:
+                    GPU_SSH.update(d)
+                with ARENA.lock:
+                    ARENA.reload_engine()
+                    payload = _gpu_payload()
+                return self._send(200, payload)
             except Exception as e:
                 return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
         if p == "/api/new":

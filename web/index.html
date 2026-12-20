@@ -127,6 +127,27 @@
         </select></label>
         <button id="btnAnalyze" class="btn wide">重新讲解</button>
       </div>
+      <div class="fgroup" id="gpuGroup">
+        <span class="gtitle">☁ 云端 GPU（SSH · KataGo）</span>
+        <label class="chk" title="启用后优先用远端 GPU 上的 KataGo CUDA 引擎；连接失败自动回落本机 KataGo / 内置引擎"><input type="checkbox" id="chkGpuOn"> 启用云端 GPU 引擎</label>
+        <label>主机 <input id="gpuHost" type="text" placeholder="connect.xxx.seetacloud.com" autocomplete="off" spellcheck="false"></label>
+        <label>端口 <input id="gpuPort" type="number" min="1" max="65535" placeholder="26152"></label>
+        <label>账号 <input id="gpuUser" type="text" placeholder="root" autocomplete="off" spellcheck="false"></label>
+        <label>密码 <input id="gpuPass" type="password" placeholder="已保存 · 留空不改" autocomplete="new-password"></label>
+        <details class="gpu-adv">
+          <summary>高级：远端路径</summary>
+          <label>目录 <input id="gpuDir" type="text" placeholder="/root/autodl-tmp/gozl"></label>
+          <label>KataGo <input id="gpuKatago" type="text" placeholder="third_party/.../AppRun"></label>
+          <label>配置 <input id="gpuConfig" type="text" placeholder="analysis_web.cfg"></label>
+          <label>模型 <input id="gpuModel" type="text" placeholder="models/teacher_b28.bin.gz"></label>
+          <label>超时 <input id="gpuTimeout" type="number" min="10" max="600" placeholder="90"></label>
+        </details>
+        <p class="fnote" id="gpuStatus">未配置</p>
+        <div class="fbtns gpu-btns">
+          <button id="btnGpuTest" class="btn" type="button">测试连接</button>
+          <button id="btnGpuSave" class="btn btn-primary" type="button">保存并应用</button>
+        </div>
+      </div>
       <div class="fgroup">
         <span class="gtitle">显示</span>
         <label class="chk"><input type="checkbox" id="chkHeat" checked> 标出候选胜率</label>

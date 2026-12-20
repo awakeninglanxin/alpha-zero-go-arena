@@ -85,14 +85,14 @@
   function populate() {
     if (populated || !S.cfg) return;
     CFG = S.cfg;
-    var size = $("selSize");
+    var size = $("selSize"); size.innerHTML = "";
     var SZ_NOTE = { 5: "（超小盘 · 启蒙）", 7: "（小盘 · 儿童）", 9: "（少儿常用）", 13: "（中盘）", 19: "（标准）" };
     CFG.sizes.forEach(function (n) {
       var o = document.createElement("option"); o.value = n;
       o.textContent = n + " 路" + (SZ_NOTE[n] || "");
       size.appendChild(o);
     });
-    var diff = $("selDiff");
+    var diff = $("selDiff"); diff.innerHTML = "";
     var gpuOn = !!(CFG.gpu && CFG.gpu.available);
     CFG.difficulty.levels.forEach(function (d) {
       var o = document.createElement("option");
@@ -100,7 +100,7 @@
       o.value = d.level; o.textContent = d.level + " " + d.name + "（" + v + " 次" + (gpuOn ? " · GPU" : "") + "）";
       o.title = d.desc; diff.appendChild(o);
     });
-    var dep = $("selDepth");
+    var dep = $("selDepth"); dep.innerHTML = "";
     CFG.analysis.levels.forEach(function (d) {
       var o = document.createElement("option");
       o.value = d.key; o.textContent = d.name + " · " + d.desc; dep.appendChild(o);
@@ -182,8 +182,9 @@
     $("turnBadge").textContent = S.toPlay === "B" ? "黑方" : "白方";
     $("plyBadge").textContent = S.moveNo;
     var ei = S.engineInfo || {};
-    $("engineBadge").textContent = ei.engine === "katago" ? "KataGo" : "内置 AZ";
-    $("engineBadge").title = (ei.label || "") + " · " + (ei.detail || "");
+    $("engineBadge").textContent = ei.engine === "katago" ? (ei.remote ? "KataGo ☁" : "KataGo") : "内置 AZ";
+    $("engineBadge").title = (ei.label || "") + " · " + (ei.detail || "") +
+      (ei.remote ? " · 云端 GPU（SSH）" : "");
     $("selSize").value = S.size;
     $("selHuman").value = S.human;
     syncSide(S.human);
@@ -316,8 +317,10 @@
         A.mentorInfo.ratio + "</b>，严格更深）；" + A.mentorInfo.rule + "<br>" : "") +
       "<b>为何多个点胜率完全相同</b>：开局镜像/对称点在数学上等价，6-block 小网络 + 有限访问数会给它们完全相同的评估值，表中已标「对称等价」，不是数值错误； |Δ|&lt;1pt 标「≈」是低算力噪声。落子后区分度会明显增大。<br>" +
       (A.engine === "katago"
-        ? "<b>精度</b>：KataGo 神经网络 + MCTS 给出的真实评估（本机 6-block 小网络，CPU 推理；非满血 b28 大模型）。"
-        : "<b>精度</b>：内置启发式价值 + PUCT 模拟，属可解释的教学估计，<b>不等于 KataGo 的职业级判断</b>；切到 KataGo 引擎可得更强评估。") +
+        ? "<b>精度</b>：KataGo 神经网络 + MCTS 给出的真实评估（" +
+          (A.label || "KataGo") + " · " + (A.detail || "") +
+          "；可在右侧「☁ 云端 GPU」填 AutoDL SSH 账号密码接入 4090 CUDA 大网）。"
+        : "<b>精度</b>：内置启发式价值 + PUCT 模拟，属可解释的教学估计，<b>不等于 KataGo 的职业级判断</b>；切到 KataGo 引擎（或右侧接入云端 GPU）可得更强评估。") +
       (A.error ? "<br><b>提示</b>：" + A.error : "");
   }
 
@@ -351,6 +354,112 @@
       '<span class="sum"><i>Q + U</i><b>' + d.score.toFixed(3) + '</b></span>' +
       '<span><i>√N / c</i><b>' + d.sqrtN.toFixed(2) + ' / ' + d.cPuct + '</b></span>';
     $("puctNote").textContent = puct.explain + " " + puct.note;
+  }
+
+  // ------------------------------------------------------------ 云端 GPU（SSH）设置
+  var GPU_BUSY = false;
+  function gpuSetStatus(txt, cls) {
+    var e = $("gpuStatus");
+    if (!e) return;
+    e.textContent = txt;
+    e.className = "fnote" + (cls ? " " + cls : "");
+  }
+  function gpuFill(cfg, keepPass) {
+    cfg = cfg || {};
+    if ($("chkGpuOn")) $("chkGpuOn").checked = !!cfg.enabled;
+    if ($("gpuHost")) $("gpuHost").value = cfg.host || "";
+    if ($("gpuPort")) $("gpuPort").value = cfg.port || 22;
+    if ($("gpuUser")) $("gpuUser").value = cfg.user || "root";
+    if ($("gpuDir")) $("gpuDir").value = cfg.remoteDir || "";
+    if ($("gpuKatago")) $("gpuKatago").value = cfg.katago || "";
+    if ($("gpuConfig")) $("gpuConfig").value = cfg.config || "";
+    if ($("gpuModel")) $("gpuModel").value = cfg.model || "";
+    if ($("gpuTimeout")) $("gpuTimeout").value = cfg.timeout || 90;
+    if ($("gpuPass")) {
+      $("gpuPass").value = "";
+      $("gpuPass").placeholder = cfg.hasPassword ? "已保存（留空不改）" : "SSH 密码";
+    }
+  }
+  function gpuBody() {
+    var b = {
+      enabled: $("chkGpuOn").checked,
+      host: $("gpuHost").value.trim(),
+      port: parseInt($("gpuPort").value, 10) || 22,
+      user: $("gpuUser").value.trim(),
+      remoteDir: $("gpuDir").value.trim(),
+      katago: $("gpuKatago").value.trim(),
+      config: $("gpuConfig").value.trim(),
+      model: $("gpuModel").value.trim(),
+      timeout: parseInt($("gpuTimeout").value, 10) || 90
+    };
+    var pw = $("gpuPass").value;
+    if (pw) b.password = pw;
+    return b;
+  }
+  function gpuRenderStatus(payload) {
+    var st = (payload && payload.status) || {};
+    var cf = (payload && payload.config) || {};
+    if (st.connected) {
+      gpuSetStatus("✅ 已连接 · " + (st.gpuName || "GPU") + " · " + (st.host || "") + ":" + (st.port || "") +
+        (st.latencyMs ? " · 延迟 " + st.latencyMs + "ms" : ""), "ok");
+    } else if (st.enabled && st.error) {
+      gpuSetStatus("⚠ 已启用但连接失败：" + st.error + "（已回落本机引擎）", "err");
+    } else if (st.enabled && !st.configured) {
+      gpuSetStatus("请填写主机 / 账号 / 密码，再点「保存并应用」。", "err");
+    } else if (st.enabled) {
+      gpuSetStatus("已启用，尚未连接。");
+    } else if (st.configured) {
+      gpuSetStatus("已保存账号（未启用）。勾选「启用云端 GPU 引擎」再保存即接入。");
+    } else {
+      gpuSetStatus("未配置：填 AutoDL 的 SSH 主机 / 端口 / 账号 / 密码。");
+    }
+    if (payload && payload.config && ($("gpuHost").value === "" && !GPU_BUSY)) gpuFill(payload.config);
+  }
+  async function loadGpuSsh() {
+    try {
+      var p = await api("/api/gpu/ssh");
+      if (p && p.ok) { gpuFill(p.config); gpuRenderStatus(p); }
+      else gpuSetStatus("读取 GPU 设置失败：" + ((p && p.error) || "未知"), "err");
+    } catch (e) {
+      gpuSetStatus("读取 GPU 设置失败：" + String(e), "err");
+    }
+  }
+  function gpuSetBusy(on) {
+    GPU_BUSY = !!on;
+    ["btnGpuTest", "btnGpuSave", "chkGpuOn", "gpuHost", "gpuPort", "gpuUser", "gpuPass"].forEach(function (id) {
+      var e = $(id); if (e) e.disabled = !!on;
+    });
+  }
+  async function gpuTest() {
+    if (GPU_BUSY) return;
+    gpuSetBusy(true);
+    gpuSetStatus("正在测试 SSH 连接与远端 KataGo…", "busy");
+    var r;
+    try { r = await api("/api/gpu/ssh/test", gpuBody()); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    gpuSetBusy(false);
+    if (r && r.ok) {
+      gpuSetStatus("✅ 连接成功 · " + (r.gpuName || "GPU") + " · " + (r.katagoVersion || "KataGo") +
+        " · " + (r.backend || "CUDA") + " · " + r.elapsedMs + "ms", "ok");
+    } else {
+      gpuSetStatus("❌ 测试失败：" + ((r && r.error) || "未知错误"), "err");
+    }
+  }
+  async function gpuSave() {
+    if (GPU_BUSY) return;
+    gpuSetBusy(true);
+    gpuSetStatus("正在保存并连接云端 GPU（首次加载 KataGo 模型约需几秒）…", "busy");
+    var r;
+    try { r = await api("/api/gpu/ssh", gpuBody()); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    gpuSetBusy(false);
+    if (!r || !r.ok) { gpuSetStatus("❌ 保存失败：" + ((r && r.error) || "未知错误"), "err"); return; }
+    gpuFill(r.config);
+    gpuRenderStatus(r);
+    if (r.config) gpuFill(r.config);
+    populated = false;
+    await refresh();
+    if ($("chkAuto").checked) analyze();
   }
 
   // ------------------------------------------------------------ 流程
@@ -528,6 +637,8 @@
     if ($("selSize")) {
       $("selSize").addEventListener("change", function () { syncHandicapOptions("0"); });
     }
+    if ($("btnGpuTest")) $("btnGpuTest").addEventListener("click", gpuTest);
+    if ($("btnGpuSave")) $("btnGpuSave").addEventListener("click", gpuSave);
     SIDES.forEach(function (b) {
       b.addEventListener("click", function () {
         if (busy) return;
@@ -594,7 +705,7 @@
 
   async function init() {
     bind();
-    await refresh();
+    await Promise.all([refresh(), loadGpuSsh()]);
     if (S && S.toPlay === S.ai && !S.over) await aiTurn();
     await analyze();
     var tab = "duel";

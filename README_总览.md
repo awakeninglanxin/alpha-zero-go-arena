@@ -351,3 +351,44 @@ POST /api/kids/reset                           # 清空进度
 | 落地 | `models/latest_9.pt`（1.9MB，6 残差块 / 64 通道 / 蒸馏自 kata1-b18c384nbt）；`Net(n=9)` 自动走 torch；CPU 单张 3.8ms、batch8 18.5ms，9 路讲解约 0.9s/次 |
 | 修复 | ① `network.py` torch 推理张量形状（`(6,n²)` → `(B,6,n,n)`），旧代码在有权重时会直接崩；② `train_distill.py` 真复制 best 到 `models/`，新增 `--augment 1` 对称增广；③ `predict_batch` 一致性测试容差改 1e-5（torch 批卷积浮点差 ~1e-6） |
 | 复现 | `docs/GPU蒸馏_环境配置_AutoDL.md` §七；基准 `tests/_bench_torch.py`；`tests/_bench_mcts.py` 固定 heuristic 保证搜索消融可比 |
+
+
+## 十五、2026-12-20 追加：云端 GPU（SSH）接入 · AutoDL 4090 + KataGo b28 · 账号密码可改
+
+### 15.1 方案吸收（来源：元宝《围棋开源项目分类整理》路线①）
+- 全网最强开源引擎 = **KataGo**（AlphaZero 式自对弈 + MCTS + Analysis 协议）；本地只剩 CPU 小网，云端 4090 可挂满血 **kata1-b28c512nbt**（271MB）。
+- 元宝路线①是「原生 KataGo + 网页桥接」。本项目没有另起 fastgtp/katago-server 或开公网端口，
+  而是用 **paramiko SSH 常驻通道**直接对接远端 `KataGo analysis`：与本地 `KataGoBridge` 同协议、同归一化，
+  复用全部 `/api/analyze` `/api/ai` `/api/predict` 与 Mentor 逻辑，且本机主动连出、无公网暴露面。
+- 云端实例已签收：KataGo v1.19.0 CUDA 12.8（AppImage 解包 AppRun），模型 `teacher_b28.bin.gz`（271,440,852 字节，50 秒下完）
+  + `teacher_b18.bin.gz` 备选/蒸馏教师；`analysis_web.cfg`：1 分析线程 × 16 搜索线程、`nnMaxBatchSize=32`、`maxVisits=4000`、`reportAnalysisWinratesAs=SIDETOMOVE`。
+
+### 15.2 网页设置与能力
+
+| 项 | 实现 |
+|---|---|
+| 入口 | 对弈台右侧「⚙ 对局参数」浮窗新增「☁ 云端 GPU（SSH · KataGo）」组：启用勾选、主机、端口、账号、密码（password 输入）、高级远端路径（目录/KataGo/配置/模型/超时）、测试连接、保存并应用 |
+| 改账号/改密码 | 直接改输入框 →「保存并应用」即重连；密码留空=不改旧密码；新密码非空覆盖；`clearPassword` 可清空；改错密码/账号会红字提示并自动回落本机引擎，改回正确即恢复 |
+| 凭据安全 | 存 `data/gpu_ssh.json`（已 .gitignore，POSIX 尝试 600）；所有接口只返回 `hasPassword`，**永不回显明文密码**；日志不打印密码 |
+| 引擎优先级 | 云端 GPU（启用且账号齐全）→ 本机 KataGo → 内置 AlphaZero；远端失败/重连失败均安全回落，页面状态栏给出原因 |
+| 算力放大 | 远端生效时 `_gpu_on()` 为真：难度档/讲解访问数 ×3（config `gpu.visitMultiplier`），远端上限 `gpu.remoteMaxVisits=3000`（本机 CPU 400 / 本机 GPU 1600）；右上角引擎徽章显示 **KataGo ☁**，讲解精度说明标出远端 GPU 与网络名 |
+| 接口 | `GET /api/gpu/ssh`（脱敏配置+连接状态+引擎信息）、`POST /api/gpu/ssh/test`、`POST /api/gpu/ssh` |
+| 代码 | 新增 `server/engine/remote_gpu.py`（`GpuSshConfig` / `RemoteKataGoBridge(KataGoBridge)` / `test_connection` / `_probe`）；`app.py` 启动/重连接入；`web/index.html`、`web/style.css`、`web/app.js` 增加设置组与状态渲染 |
+
+### 15.3 实测指标（AutoDL RTX 4090D 24GB，KataGo v1.19.0 CUDA 12.8，b28）
+
+| 项 | 数值 |
+|---|---|
+| 测试连接（SSH+nvidia-smi+version+文件检查） | 0.94–1.10 s |
+| 首次分析（冷启 b28 载入 CUDA + 600 visits，19 路） | ≈ 9.2 s |
+| 热分析 19 路 1000 / 2000 visits（16 线程） | 2.7 s / 3.4 s（8 线程：3.4 / 3.9 s） |
+| 同局面再讲解（缓存+树复用） | 0.28 s |
+| b18 对比（热 480 / 2400 visits） | 0.67 s / 3.9 s（约 600 visits/s） |
+| 19 路空盘 7.5 目（b28 1000 visits） | 黑胜率 34.4%、目差 −0.88 |
+| 9 路空盘 6.5 目（b28 160/1000 visits） | 黑胜率 88–92%、目差 +0.8~+0.9 |
+
+### 15.4 验收
+- 后端 `tests/test_all.py` **142/142**（新增 8B：默认无密码、脱敏、落盘重载、只改主机沿用密码、空密码不覆盖、新密码覆盖、clearPassword、夹取、坏地址可读错误、默认路径、gitignore）。
+- 新 UI `tests/_ui_gpu_test.cjs` **17/17**（真实 GPU 环境变量）：面板字段/接口脱敏/坏地址测试失败/保存失败回落/真机测试连接/保存后 KataGo ☁ + remote/远端分析成功/**改错密码→失败并落盘→改回成功**/**改错账号→失败→改回成功**/无 JS 报错；无凭据时 8/8 只测失败回落。
+- 回归：`tests/_ui_test.cjs` **28/28**、`tests/_ui_pro_test.cjs` **20/20**。
+- 文档：`docs/云端GPU_SSH接入.md`（架构、配置步骤、API、实测、安全）；截图 `tests/_gpuB_connected.png`。

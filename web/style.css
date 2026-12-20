@@ -359,3 +359,20 @@ body.tab-pro .kids-cur, body.tab-kids .kids-cur { background: #fffdf7; }
 .pro-view .klesson.active { border-color: #4f46e5; background: #eef2ff; box-shadow: inset 3px 0 0 #4f46e5; }
 .pro-view .kids-cur-head span { background: #4f46e5; }
 .pro-view .kids-cur-head b { color: #1e1b4b; }
+
+/* ===== 云端 GPU（SSH）设置组 ===== */
+.fgroup input[type="text"], .fgroup input[type="number"], .fgroup input[type="password"] {
+  width: 126px; border: 1px solid #cbd5e1; border-radius: 3px; padding: 3px 5px;
+  font-size: 11.5px; color: #111827; background: #fff;
+}
+.fgroup input[type="text"]:focus, .fgroup input[type="number"]:focus, .fgroup input[type="password"]:focus {
+  outline: 1px solid #1d4ed8;
+}
+.gpu-adv { margin: 4px 0 2px; }
+.gpu-adv summary { font-size: 11px; color: #1d4ed8; cursor: pointer; }
+.gpu-adv label { margin: 3px 0; }
+.gpu-btns { grid-template-columns: 1fr 1fr; }
+#gpuStatus { word-break: break-all; }
+#gpuStatus.ok { color: #15803d; }
+#gpuStatus.err { color: #b91c1c; }
+#gpuStatus.busy { color: #1d4ed8; }

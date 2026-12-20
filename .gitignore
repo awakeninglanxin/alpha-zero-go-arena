@@ -26,3 +26,7 @@ third_party/*.log
 # 浏览器测试用临时 profile
 _chrome_prof/
 *.tmp
+
+# 云端 GPU SSH 凭据（本机保存，绝不入库）
+data/gpu_ssh.json
+data/gpu_ssh.json.tmp

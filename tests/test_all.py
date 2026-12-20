@@ -774,6 +774,48 @@ def test_schedule_and_gpu():
     k.close()
 
 
+def test_remote_gpu():
+    print("\n== 8B. 云端 GPU（SSH）设置 · 凭据脱敏 · 失败安全回落 ==")
+    from engine import remote_gpu as RG
+    with tempfile.TemporaryDirectory() as td:
+        pth = os.path.join(td, "gpu_ssh.json")
+        c = RG.GpuSshConfig(pth)
+        ok("默认未启用 / 无密码，对外 config 不含 password 字段",
+           not c.enabled and not c.has_credentials() and not c.public().get("hasPassword")
+           and "password" not in c.public(),
+           str(c.public()))
+        c.update({"enabled": True, "host": "example.com", "port": "2222", "user": "root",
+                  "password": "s3cr3t", "model": "models/teacher_b28.bin.gz"})
+        ok("保存后启用 / 端口转 int / 密码仅存 hasPassword",
+           c.enabled and c.public()["port"] == 2222 and c.public()["hasPassword"]
+           and "password" not in c.public() and "s3cr3t" not in str(c.public()))
+        c2 = RG.GpuSshConfig(pth)
+        ok("凭据落盘可重载（换实例/重启服务后仍生效）",
+           c2.enabled and c2.has_credentials() and c2.data.get("password") == "s3cr3t")
+        cand = c.candidate({"host": "h2", "user": "ubuntu"})       # 密码留空
+        ok("只改主机/账号时沿用原密码", cand["password"] == "s3cr3t" and cand["host"] == "h2"
+           and cand["user"] == "ubuntu")
+        ok("显式提交空密码不覆盖原密码", c.candidate({"password": ""})["password"] == "s3cr3t")
+        ok("提交新密码立即覆盖（支持改密）", c.candidate({"password": "newpw"})["password"] == "newpw")
+        ok("clearPassword 可清空密码", c.candidate({"clearPassword": True})["password"] == "")
+        cl = c.candidate({"port": "99999", "timeout": 1})
+        ok("端口夹到 1..65535 / 超时夹到 10..600", cl["port"] == 65535 and cl["timeout"] == 10)
+        c.update({"host": "h3", "password": ""})
+        ok("update 留空密码不丢已存密码, 并写入 updatedAt",
+           c.data["password"] == "s3cr3t" and c.data["host"] == "h3" and bool(c.data.get("updatedAt")))
+        ok("开关可关闭（保留账号密码）", c.candidate({"enabled": False})["enabled"] is False)
+        res = RG.test_connection({"host": "127.0.0.1", "port": 1, "user": "root", "password": "x"}, timeout=2)
+        ok("连不上时返回 ok=False + 可读错误（不抛异常）",
+           res.get("ok") is False and bool(res.get("error")), str(res.get("error"))[:80])
+        rd, k, cf, m = RG._remote_paths(RG.DEFAULTS)
+        ok("默认远端路径：gozl 目录 / AppRun / analysis_web.cfg / b28 模型",
+           rd == "/root/autodl-tmp/gozl" and k.endswith("AppRun")
+           and cf == "analysis_web.cfg" and m.endswith("teacher_b28.bin.gz"),
+           f"{rd} | {k} | {cf} | {m}")
+        ok("ssh config 默认不随 git 入库（.gitignore 覆盖 data/gpu_ssh.json）",
+           "data/gpu_ssh.json" in open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read())
+
+
 def test_search_and_tactics_v2():
     print("\n== 9. 搜索升级（批处理/虚拟损失/树复用）· quiesce v2（征子/劫）· 对手漏算模型 ==")
     net = Net(n=9)
@@ -930,6 +972,7 @@ def main():
     test_pro()
     test_handicap()
     test_schedule_and_gpu()
+    test_remote_gpu()
     test_search_and_tactics_v2()
     good = sum(1 for _, v in PASS if v)
     print("\n" + "=" * 66)

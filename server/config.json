@@ -96,15 +96,27 @@
   "topK": 3,
   "pvLen": 3,
   "gpu": {
-    "note": "有 GPU 时自动生效：KataGo 用 CUDA 版、内置网放上显卡；难度档/分析深度访问数按倍数放大（CPU 做搜索树与规则、GPU 做网络推理）。无 GPU 时全部按原 CPU 基线。",
+    "note": "本机有 GPU（PyTorch CUDA / 本机 KataGo CUDA）或网页「☁ 云端 GPU（SSH）」已连接远端 KataGo CUDA 时自动生效：难度档/分析深度访问数按倍数放大，远端引擎访问数上限 remoteMaxVisits（4090 上比本机 1600 更高）。无 GPU 时全部按原 CPU 基线；云端连接失败自动回落本机 KataGo / 内置引擎。",
     "visitMultiplier": 3,
     "analysisMultiplier": 3,
     "builtinCaps": {
-      "cpu": { "9": 400, "13": 220, "19": 120, "default": 120 },
-      "gpu": { "9": 1500, "13": 1000, "19": 800, "default": 300 }
+      "cpu": {
+        "9": 400,
+        "13": 220,
+        "19": 120,
+        "default": 120
+      },
+      "gpu": {
+        "9": 1500,
+        "13": 1000,
+        "19": 800,
+        "default": 300
+      }
     },
     "katagoCudaExe": "third_party/katago_gpu/katago.exe",
-    "katagoGpuModel": "third_party/net_gpu.txt.gz"
+    "katagoGpuModel": "third_party/net_gpu.txt.gz",
+    "remoteMaxVisits": 3000,
+    "remoteNote": "SSH 账号密码存 data/gpu_ssh.json（不入库）；对外接口永不回显密码。"
   },
   "mcts": {
     "note": "内置 AlphaZero 搜索：GPU 时批处理叶子并行（虚拟损失），CPU 时串行；树复用同一局连续分析直接沿用子树；quiescePlies 为叶节点强制手延伸层数（0=关闭）。",
@@ -116,7 +128,11 @@
   },
   "mentor": {
     "note": "奇兵分 = cold·冷门度 + tactic·手段分 + miss·对手漏算概率；miss 来自当前难度档的真实选点模型。strengthMultiplier 保证导师搜索访问数严格高于当前难度 AI（max(讲解深度, 对手实际访问数 × 倍率)）。",
-    "surpriseWeights": {"cold": 0.40, "tactic": 0.35, "miss": 0.25},
+    "surpriseWeights": {
+      "cold": 0.4,
+      "tactic": 0.35,
+      "miss": 0.25
+    },
     "strengthMultiplier": 1.5
   },
   "katago": {
