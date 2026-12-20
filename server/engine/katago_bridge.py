@@ -66,6 +66,19 @@ class KataGoBridge:
                 return
         self._read_cfg()
         try:
+            # 云端/类 Unix：上传解压可能丢失可执行位；日志目录可能不存在 → 启动前自动补齐
+            if os.name != "nt":
+                try:
+                    import stat as _stat
+                    _m = os.stat(self.exe).st_mode
+                    if not (_m & _stat.S_IXUSR):
+                        os.chmod(self.exe, _m | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
+                except Exception:
+                    pass
+                try:
+                    os.makedirs(os.path.join(self.base, "analysis_logs"), exist_ok=True)
+                except Exception:
+                    pass
             self.proc = subprocess.Popen(
                 [self.exe, "analysis", "-config", self.cfg, "-model", self.model],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,

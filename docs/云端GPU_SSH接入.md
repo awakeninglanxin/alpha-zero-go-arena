@@ -118,3 +118,13 @@ cudaDeviceToUse = 0
 - AutoDL 按小时计费：不用时在控制台关机；数据盘保留 `gozl` 目录，下次开机直接点「保存并应用」重连。
 - 若将来要多用户/多人同时下棋：可再按元宝方案 A 在云端加 `katago-server`（MIT，REST 排队）替代 SSH 桥接；
   当前单用户网页直接复用一个常驻分析进程，延迟最低。
+
+## 8. WorkBuddy 在线版（Linux KataGo，零 SSH 依赖）
+
+分享链接：https://alpha-zero-go.app.workbuddy.host/?sharecode=CXZ77ENDZL
+
+- 之前在线沙箱只有纯 Python 内置引擎；现已把 KataGo v1.18.1 Eigen Linux 二进制（`katago-v1.18.1-eigen-linux-x64.zip`，41.8 MB，经 `gh-proxy.com` 镜像下载）放入部署包
+  `go-arena-cloud/third_party/katago/katago`，在线版引擎即 `KataGo v1.18.1 · Eigen(CPU/AVX2)`。
+- 适配改动：`katago_bridge.py` 在类 Unix 下启动前自动补 `chmod +x` 与创建 `analysis_logs/`（上传解压不保留执行位）。
+- 实测（2026-12-20）：`/api/ai` 约 1.05 s、`/api/analyze` 完整导师分析约 1.5 s（200 visits，3 候选）。
+- 部署包绝不包含 `data/gpu_ssh.json` 等本机凭据；Windows 二进制（`katago.exe`）仅本地使用，不入库、不上传。
