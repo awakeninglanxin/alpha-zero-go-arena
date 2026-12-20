@@ -2,3 +2,5 @@
 # 下面两项只用于「AlphaZero 自对弈训练」(server/selfplay.py)，不装也能正常对弈/讲解。
 # 本机已装：torch 2.11.0+cpu
 torch>=2.0
+# 云端 GPU（SSH）接入只需要 paramiko；不用云端可忽略。
+paramiko>=3.0

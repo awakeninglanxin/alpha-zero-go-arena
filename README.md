@@ -7,7 +7,8 @@
 > 给 GPT-Astra 的升级作业：[`TASK_给GPT_Astra_全栈升级作业.md`](TASK_给GPT_Astra_全栈升级作业.md)  
 > 内部预研（最智慧算法提案）：[`docs/内部预研_最智慧算法提案.md`](docs/内部预研_最智慧算法提案.md)  
 > AutoDL / GPU 环境配置：[`docs/GPU蒸馏_环境配置_AutoDL.md`](docs/GPU蒸馏_环境配置_AutoDL.md)  
-> 云端 GPU（SSH）接入：[`docs/云端GPU_SSH接入.md`](docs/云端GPU_SSH接入.md)
+> 云端 GPU（SSH）接入：[`docs/云端GPU_SSH接入.md`](docs/云端GPU_SSH接入.md)  
+> 小白教程（给别人开 AutoDL 并把 SSH 交给 WorkBuddy 用上 GPU 下棋）：[`docs/新手教程_给别人开通云端GPU.md`](docs/新手教程_给别人开通云端GPU.md)
 
 ---
 
@@ -44,6 +45,8 @@ python3 server/app.py          # 端口 8772（server/config.json 可改）
 ```
 
 KataGo 发布页：<https://github.com/lightvector/KataGo/releases>（选 Eigen 或 CUDA 版；GPU 版放 `third_party/katago_gpu/katago.exe` 或 Linux 二进制并按 `docs/GPU蒸馏_环境配置_AutoDL.md` 配置）。
+
+> 想用云端 4090 GPU（更强、零本机显卡要求）？照 [`docs/新手教程_给别人开通云端GPU.md`](docs/新手教程_给别人开通云端GPU.md) 做：注册 AutoDL → 开机 → 实例里跑 `bash scripts/setup_autodl_gozl.sh` → 把 SSH 主机/端口/密码填进网页或交给 WorkBuddy；云端 SSH 只依赖 `paramiko`（`pip install "paramiko>=3.0"`）。
 
 ## 验证
 

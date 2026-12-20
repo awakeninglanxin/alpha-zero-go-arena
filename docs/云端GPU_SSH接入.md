@@ -27,6 +27,8 @@ server/app.py  ── Arena ──▶  RemoteKataGoBridge（engine/remote_gpu.py
 - 云端 GPU 生效时：难度档/讲解深度访问数按 `gpu.visitMultiplier`（3）放大，
   远端引擎访问数上限 `gpu.remoteMaxVisits`（3000，本机 CPU 为 400、本机 GPU 为 1600）。
 
+> 第一次开 AutoDL、要把 SSH 交给另一台电脑的 WorkBuddy？先看图文步骤版：`docs/新手教程_给别人开通云端GPU.md`（里面也可一键跑 `scripts/setup_autodl_gozl.sh`）。
+
 ## 2. 云端实例准备（一次性）
 
 已在 AutoDL RTX 4090D 实例 `/root/autodl-tmp/gozl` 配好：
