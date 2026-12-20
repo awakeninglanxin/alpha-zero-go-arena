@@ -839,6 +839,62 @@ def test_remote_gpu():
         ok("ssh config 默认不随 git 入库（.gitignore 覆盖 data/gpu_ssh.json）",
            "data/gpu_ssh.json" in open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read())
 
+        # 8B.2 云端 GPU 关机 / SSH 断开 → 立即自动切换本机 KataGo（CPU），本机不可用再回落内置引擎
+        class _FakeCh:
+            closed = False
+            def get_transport(self):
+                return type("_DeadTr", (), {"is_active": lambda self: False})()
+            def exit_status_ready(self):
+                return False
+        ok("_ChannelProc.poll：SSH 传输层已断开 → 立刻判定远端进程已死",
+           RG._ChannelProc(_FakeCh()).poll() == 1)
+        rb = RG.RemoteKataGoBridge.__new__(RG.RemoteKataGoBridge)
+        rb.ok = True; rb.proc = RG._ChannelProc(_FakeCh()); rb._ssh = None
+        ok("RemoteKataGoBridge.available：传输层断开即返回 False（不用等分析超时）",
+           rb.available() is False)
+
+        import app as APP
+        class _DeadRemote:
+            def __init__(self): self.closed = False
+            def available(self): return False
+            def ensure(self): raise AssertionError("云端断开时不应在请求线程里等 SSH 重连")
+            def close(self): self.closed = True
+        class _LocalKat:
+            version = "KataGo v1.18.1 · Eigen(CPU/AVX2)"
+            def available(self): return True
+            def close(self): pass
+        class _NoLocal:
+            reason = "缺少文件：katago.exe"
+            def available(self): return False
+            def close(self): pass
+        orig_kb = APP.KataGoBridge
+        try:
+            dead = _DeadRemote()
+            ar = APP.Arena.__new__(APP.Arena)
+            ar.engine_mode = "auto"; ar.builtin = object(); ar.katago = dead
+            ar.katago_remote = True; ar.katago_reason = "已就绪（云端 GPU · SSH）"; ar.remote_error = ""
+            APP.REMOTE_GPU.update(ok=True, bridge=dead, gpuName="RTX 4090", error="")
+            APP.KataGoBridge = lambda *a, **k: _LocalKat()
+            eng = ar.active_engine()
+            ok("云端 GPU 关机（桥不可用）→ 立即切换本机 KataGo（CPU），不等 SSH 重连",
+               isinstance(eng, _LocalKat) and ar.katago is eng and not ar.katago_remote
+               and dead.closed and "本机 KataGo" in ar.katago_reason
+               and bool(APP.REMOTE_GPU.get("error")) and APP.CFG["gpu"].get("remote") is False
+               and APP.CFG["gpu"].get("backend") != "remote-katago",
+               f"{ar.katago_reason} | remote={APP.REMOTE_GPU}")
+            ar2 = APP.Arena.__new__(APP.Arena)
+            ar2.engine_mode = "auto"; ar2.builtin = object(); ar2.katago = _DeadRemote()
+            ar2.katago_remote = True; ar2.katago_reason = ""; ar2.remote_error = ""
+            APP.REMOTE_GPU.update(ok=True, bridge=ar2.katago, error="")
+            APP.KataGoBridge = lambda *a, **k: _NoLocal()
+            eng2 = ar2.active_engine()
+            ok("云端断开且本机 KataGo 不可用 → 回落内置引擎（不抛异常）",
+               eng2 is ar2.builtin and "内置引擎" in ar2.katago_reason and not ar2.katago_remote,
+               ar2.katago_reason)
+        finally:
+            APP.KataGoBridge = orig_kb
+            APP.REMOTE_GPU.update(ok=False, bridge=None, error="")
+
 
 def test_search_and_tactics_v2():
     print("\n== 9. 搜索升级（批处理/虚拟损失/树复用）· quiesce v2（征子/劫）· 对手漏算模型 ==")

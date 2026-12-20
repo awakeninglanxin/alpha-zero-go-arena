@@ -63,6 +63,7 @@ GPU_SSH = GpuSshConfig(os.path.join(DATA_DIR, "gpu_ssh.json"))
 GPU_SSH_LOCK = threading.Lock()
 REMOTE_GPU = {"ok": False, "bridge": None, "gpuName": "", "host": "", "port": 0,
               "user": "", "error": "", "latencyMs": 0}
+ENGINE_SWITCH_LOCK = threading.Lock()
 CFG.setdefault("gpu", {}).update({
     "available": bool(GPU.get("available")),
     "name": GPU.get("name", ""),
@@ -296,6 +297,41 @@ class Arena:
         except Exception as e:
             self.katago_reason = f"{type(e).__name__}: {e}"
 
+    def _switch_to_local(self, reason=""):
+        """云端 GPU 断开时立即回落本机 KataGo（CPU/Eigen），本机也不可用则交给内置引擎。"""
+        with ENGINE_SWITCH_LOCK:
+            # 已有其他线程完成切换（本机 KataGo 已就绪）→ 直接复用
+            if (not self.katago_remote and self.katago is not None
+                    and self.katago.available()):
+                return self.katago
+            reason = str(reason or "云端 GPU 连接已断开").strip()[:160]
+            self.remote_error = reason
+            REMOTE_GPU.update(ok=False, bridge=None, error=reason, latencyMs=0)
+            old = self.katago
+            self.katago = None
+            self.katago_remote = False
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            local, why = None, ""
+            try:
+                k = KataGoBridge()
+                if k.available():
+                    local = k
+                else:
+                    why = k.reason or "未知原因"
+            except Exception as e:
+                why = f"{type(e).__name__}: {e}"
+            if local is not None:
+                self.katago = local
+                self.katago_reason = f"云端 GPU 不可用已自动切换本机 KataGo（{reason}）"
+            else:
+                self.katago_reason = f"云端 GPU 不可用，本机 KataGo 也不可用（{why}），已切换内置引擎"
+            _sync_gpu_cfg()           # 倍率/可用标记同步回 CPU 基线
+            return self.katago
+
     def reload_engine(self):
         """SSH 配置变更后重连：先关旧引擎，再按新配置初始化。"""
         old = self.katago
@@ -316,6 +352,13 @@ class Arena:
             return self.builtin
         if self.katago is not None:
             if not self.katago.available():
+                if self.katago_remote:
+                    # 云端 SSH 已断开（例如 AutoDL 关机）：不在请求线程里干等 SSH 重连超时，
+                    # 立刻切换本机 KataGo（CPU/Eigen）；本机也没有 → 内置 AlphaZero 引擎。
+                    self._switch_to_local(self.remote_error or "云端 GPU 连接已断开")
+                    if self.katago is not None and self.katago.available():
+                        return self.katago
+                    return self.builtin
                 self.katago.ensure()
             if self.katago.available():
                 return self.katago
@@ -427,19 +470,29 @@ class Arena:
         eng = self.active_engine()
         try:
             ranked, normal = [], b.pass_index
-            if eng is self.katago:
-                cap = _remote_cap() if self.katago_remote else (1600 if _gpu_on() else 400)
-                visits = max(80, min(int(lv["visits"]), cap))
-                raw = eng.analyze(b.clone(), visits=visits)
-                ranked = [(m["move"], m["visits"]) for m in raw["moves"] if m["move"] < b.pass_index]
-                ranked.sort(key=lambda kv: kv[1], reverse=True)
-                normal = self._sample(ranked, lv["temperature"], lv["topk"]) if ranked else b.pass_index
-            else:
-                cap = _builtin_cap(b.n)
-                root = self.mcts.search(b.clone(), visits=min(int(lv["visits"]), cap))
-                ranked = [(m, ch.N) for m, ch in root.children.items() if m < b.pass_index]
-                ranked.sort(key=lambda kv: kv[1], reverse=True)
-                normal = self.mcts.choose(root, lv["temperature"], lv["topk"])
+            for attempt in (0, 1):
+                try:
+                    if eng is self.katago:
+                        cap = _remote_cap() if self.katago_remote else (1600 if _gpu_on() else 400)
+                        visits = max(80, min(int(lv["visits"]), cap))
+                        raw = eng.analyze(b.clone(), visits=visits)
+                        ranked = [(m["move"], m["visits"]) for m in raw["moves"] if m["move"] < b.pass_index]
+                        ranked.sort(key=lambda kv: kv[1], reverse=True)
+                        normal = self._sample(ranked, lv["temperature"], lv["topk"]) if ranked else b.pass_index
+                    else:
+                        cap = _builtin_cap(b.n)
+                        root = self.mcts.search(b.clone(), visits=min(int(lv["visits"]), cap))
+                        ranked = [(m, ch.N) for m, ch in root.children.items() if m < b.pass_index]
+                        ranked.sort(key=lambda kv: kv[1], reverse=True)
+                        normal = self.mcts.choose(root, lv["temperature"], lv["topk"])
+                    break
+                except Exception as e:
+                    if attempt == 0 and eng is self.katago and self.katago_remote:
+                        # 云端 GPU 中途断开：立刻切本机 KataGo（CPU）重算这一手
+                        self._switch_to_local(f"云端 GPU 不可用：{type(e).__name__}: {e}")
+                        eng = self.active_engine()
+                        continue
+                    raise
 
             # 自动放水：按有效失误率改走「靠后」的次优着点；放水越大，越往后挑。
             self.last_info = ""
@@ -468,16 +521,26 @@ class Arena:
         else:
             v = int(visits or (64 if _gpu_on() else 32))
         try:
-            raw = eng.analyze(b2, visits=v, pv_len=2)
-            opp_wr = float(raw["root"]["winrate"])
-            wr = max(0.0, min(1.0, 1.0 - opp_wr))
-            lead = -float(raw["root"].get("scoreLead", 0.0) or 0.0)
-            return {"ok": True, "x": idx % b2.n, "y": idx // b2.n, "move": idx, "gtp": gtp,
-                    "winrate": round(wr, 4), "scoreLead": round(lead, 1),
-                    "visits": int(raw["root"].get("visits", v) or v),
-                    "engine": raw.get("engine", "builtin"),
-                    "color": "B" if mover == BLACK else "W",
-                    "evalOn": "child-position"}
+            for attempt in (0, 1):
+                try:
+                    raw = eng.analyze(b2, visits=v, pv_len=2)
+                    opp_wr = float(raw["root"]["winrate"])
+                    wr = max(0.0, min(1.0, 1.0 - opp_wr))
+                    lead = -float(raw["root"].get("scoreLead", 0.0) or 0.0)
+                    return {"ok": True, "x": idx % b2.n, "y": idx // b2.n, "move": idx, "gtp": gtp,
+                            "winrate": round(wr, 4), "scoreLead": round(lead, 1),
+                            "visits": int(raw["root"].get("visits", v) or v),
+                            "engine": raw.get("engine", "builtin"),
+                            "color": "B" if mover == BLACK else "W",
+                            "evalOn": "child-position"}
+                except Exception as e:
+                    if attempt == 0 and eng is self.katago and self.katago_remote:
+                        self._switch_to_local(f"云端 GPU 不可用：{type(e).__name__}: {e}")
+                        eng = self.active_engine()
+                        v = (int(visits or (96 if _gpu_on() else 48)) if eng is self.katago
+                             else int(visits or (64 if _gpu_on() else 32)))
+                        continue
+                    raise
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
             self.last_error = msg
@@ -570,8 +633,11 @@ class Arena:
             self.last_error = msg
             if eng is self.katago:                     # 引擎异常 → 自动降级再试一次
                 try:
-                    mi2 = self._mentor_budget(lv_eff, depth, self.builtin, self.board.n)
-                    out = Mentor(self.board.clone(), self.builtin).analyze(
+                    if self.katago_remote:
+                        self._switch_to_local(f"云端 GPU 不可用：{msg}")
+                    eng2 = self.active_engine()            # 本机 KataGo（CPU）或内置引擎
+                    mi2 = self._mentor_budget(lv_eff, depth, eng2, self.board.n)
+                    out = Mentor(self.board.clone(), eng2).analyze(
                         visits=mi2["visits"], top_k=CFG["topK"], pv_len=CFG["pvLen"],
                         difficulty=lv_eff,
                         blunder=_blunder(lv_eff, self.handicap),

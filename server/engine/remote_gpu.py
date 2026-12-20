@@ -168,6 +168,12 @@ def _connect_client(cfg, timeout=20):
         if "timed out" in msg.lower() or "Timeout" in name:
             raise RuntimeError(f"连接超时：{host}:{cfg.get('port', 22)}（实例是否已开机？）")
         raise RuntimeError(f"SSH 连接失败：{name}: {msg[:120]}")
+    try:
+        tr = c.get_transport()
+        if tr is not None:
+            tr.set_keepalive(10)          # 云端 GPU 关机/断网时尽快发现连接已死
+    except Exception:
+        pass
     return c
 
 
@@ -347,11 +353,19 @@ class _ChannelProc:
         self.stdout = _LineReader(ch)
 
     def poll(self):
-        if self.ch.exit_status_ready():
-            try:
-                return int(self.ch.recv_exit_status()) or 1
-            except Exception:
+        try:
+            if getattr(self.ch, "closed", False):
                 return 1
+            tr = self.ch.get_transport()
+            if tr is None or not tr.is_active():
+                return 1
+            if self.ch.exit_status_ready():
+                try:
+                    return int(self.ch.recv_exit_status()) or 1
+                except Exception:
+                    return 1
+        except Exception:
+            return 1
         return None
 
     def kill(self):
@@ -433,6 +447,19 @@ class RemoteKataGoBridge(KataGoBridge):
                 pass
             raise
 
+    def available(self):
+        if not (self.ok and self.proc is not None):
+            return False
+        try:
+            if self.proc.poll() is not None:
+                return False
+            tr = self._ssh.get_transport() if self._ssh is not None else None
+            if tr is None or not tr.is_active():
+                return False
+        except Exception:
+            return False
+        return True
+
     def _close_quiet(self):
         try:
             if self.proc is not None:
@@ -458,9 +485,6 @@ class RemoteKataGoBridge(KataGoBridge):
             pass
         self._ssh = None
         self.ok = False
-
-    def available(self):
-        return bool(self.ok and self.proc and self.proc.poll() is None)
 
     def ensure(self):
         if self.available():
