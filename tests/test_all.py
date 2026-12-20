@@ -585,7 +585,7 @@ def test_pro():
                     badp.append((pid, "双叫吃未成立", len(groups)))
     ok("专业固定题 7 道：线路合法 + 征子/倒扑/接不归提净 + 死活/双叫吃成立", not badp, f"问题 {badp[:3]}")
 
-    # 6B.2 概念题：答案索引合法；配图能解析成 9 路盘面
+    # 6B.2 概念题：答案索引合法；全部配图能解析成 9 路盘面；标记点在盘内且不压棋子
     badq = []
     ndiag = 0
     for qid, q in PC.QUIZZES.items():
@@ -599,8 +599,11 @@ def test_pro():
             for mk in q.get("marks", []):
                 if not (0 <= mk["x"] < 9 and 0 <= mk["y"] < 9):
                     badq.append((qid, "mark 越界"))
-    ok("专业概念题 21 题：答案合法 / 6 题配图可解析 / 选项稳定打乱", not badq and ndiag >= 6,
-       f"配图 {ndiag}/21 问题 {badq[:3]}")
+                elif mk.get("kind") in ("ring", "lib", "note") and bb.stones[mk["y"] * 9 + mk["x"]] != EMPTY:
+                    badq.append((qid, "标记压棋子", mk))
+    ok("专业概念题 21 题：答案合法 / 全部配图可解析 / 标记点在盘内",
+       not badq and ndiag == len(PC.QUIZZES),
+       f"配图 {ndiag}/{len(PC.QUIZZES)} 问题 {badq[:3]}")
 
     # 6B.3 全课程自动通关：13 讲 30 题全对 → 90★ / 业余 3 段 / 成就全解锁
     with tempfile.TemporaryDirectory() as td:
@@ -674,6 +677,27 @@ def test_pro():
            pub["type"] == "quiz" and pub["size"] == 9 and len(pub["stones"]) == 81
            and any(m.get("kind") == "ring" for m in pub.get("marks", [])),
            f"size={pub.get('size')} stones={len(pub.get('stones') or [])} marks={pub.get('marks')}")
+        # 6B.6 少儿：全部 11 道选择题都有配图；L5 布局 4 题（占角 / 星位 / 守角 / 拆边）都返回盘面
+        kbad = []
+        for qid, q in KC.QUIZZES.items():
+            if not q.get("diagram") or len(q["diagram"]) != 9 or any(len(r) != 9 for r in q["diagram"]):
+                kbad.append((qid, "缺图/尺寸"))
+                continue
+            bb = KC.parse_diagram(q["diagram"])
+            for mk in q.get("marks", []):
+                if not (0 <= mk["x"] < 9 and 0 <= mk["y"] < 9):
+                    kbad.append((qid, "mark 越界"))
+                elif mk.get("kind") in ("ring", "lib", "note") and bb.stones[mk["y"] * 9 + mk["x"]] != EMPTY:
+                    kbad.append((qid, "标记压棋子", mk))
+        ok("少儿概念题 11 题全部配图 + 标记合法", not kbad, f"问题 {kbad[:3]}")
+        ktr_l5 = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "kids_l5.json"))
+        l5pub = []
+        for qid in ("q-corner", "q-star", "q-shoujiao", "q-chaibian"):
+            cur = {"kind": "quiz", "qid": qid, "shuffled": KC.quiz_shuffled(qid)}
+            pp = ktr_l5._public(cur)
+            l5pub.append((qid, pp["size"], len(pp["stones"]), len(pp["marks"])))
+        ok("少儿 L5 布局 4 题（含守角/拆边）都返回 9 路盘面 + 标记",
+           all(s == 9 and n == 81 and m >= 1 for _, s, n, m in l5pub), f"{l5pub}")
         ktr2 = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "kids_resume.json"))
         ktr2.start_lesson("l1-4")
         a = _kids_solve(ktr2)                        # 做对第 1 题（选择题）

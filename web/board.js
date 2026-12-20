@@ -248,7 +248,7 @@ window.GoBoardView = (function () {
     // ⑧.5 教学标记（少儿训练）：good ✓ / bad ✕ / hint ? / ring 圈 / lib 气序号
     if (opt.marks && opt.marks.length) {
       var mg = el("g", { "pointer-events": "none" });
-      var MCOL = { good: "#15803d", bad: "#b91c1c", hint: "#d97706", ring: "#1d4ed8", lib: "#d97706" };
+      var MCOL = { good: "#15803d", bad: "#b91c1c", hint: "#d97706", ring: "#1d4ed8", lib: "#d97706", note: "#1d4ed8" };
       opt.marks.forEach(function (mk) {
         if (!mk || mk.x === undefined || mk.y === undefined) return;
         if (mk.x < 0 || mk.y < 0 || mk.x >= n || mk.y >= n) return;
@@ -284,6 +284,14 @@ window.GoBoardView = (function () {
                                 "font-weight": "700", fill: "#ffffff", "font-family": "sans-serif" });
           tl.textContent = mk.label || "\u6c14";
           mg.appendChild(tl);
+        } else if (mk.kind === "note") {
+          // 概念标注（角/边/腹、劫/材、公气…）：比气序号大一号的圆牌，白字更好认
+          mg.appendChild(el("circle", { cx: mx, cy: my, r: 15, fill: mcol, opacity: 0.95,
+                                        stroke: "#ffffff", "stroke-width": 1.6 }));
+          var tn = el("text", { x: mx, y: my + 4.6, "text-anchor": "middle", "font-size": 13.5,
+                                "font-weight": "700", fill: "#ffffff", "font-family": "sans-serif" });
+          tn.textContent = mk.label || "";
+          mg.appendChild(tn);
         }
       });
       svg.appendChild(mg);

@@ -756,24 +756,83 @@ def quiz_shuffled(qid):
 
 # ---------------------------------------------------------------- 概念题配图（有盘面依据的题都配图）
 _QUIZ_EXTRA = {
+    "q-liberty": {"diagram": [
+        ".........", "..B......", ".BB......", "...WW....", "....W....",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 3, "y": 2, "kind": "note", "label": "公"},
+                 {"x": 2, "y": 3, "kind": "note", "label": "公"}]},
+    "q-reading": {"diagram": PUZZLES["ladder_basic"]["diagram"],
+                  "marks": [{"x": 5, "y": 4, "kind": "ring"}]},
+    "q-atari-direction": {"diagram": [
+        ".........", ".........", ".BWB.....", ".........", ".........",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 2, "y": 1, "kind": "good"}, {"x": 2, "y": 3, "kind": "bad"}]},
     "q-ladder": {"diagram": PUZZLES["ladder_basic"]["diagram"],
                  "marks": [{"x": 3, "y": 4, "kind": "ring"}]},
     "q-snapback-pro": {"diagram": PUZZLES["snapback_pro"]["diagram"],
-                       "marks": [{"x": 0, "y": 0, "kind": "ring"}]},
+                       "marks": [{"x": 0, "y": 1, "kind": "ring"}]},
     "q-cut": {"diagram": PUZZLES["double_atari_pro"]["diagram"],
               "marks": [{"x": 3, "y": 0, "kind": "ring"}]},
     "q-ko-pro": {"diagram": [
         ".........", ".........", ".........", ".........", ".........", ".........",
         ".BB......", "W.WB.....", ".WB......",
     ], "marks": [{"x": 1, "y": 7, "kind": "ring"}]},
+    "q-ko-threat": {"diagram": [
+        ".....BWWB", "......B..", ".........", ".........", ".........",
+        ".........", ".BB......", "W.WB.....", ".WB......",
+    ], "marks": [{"x": 1, "y": 7, "kind": "note", "label": "劫"},
+                 {"x": 7, "y": 1, "kind": "note", "label": "材"}]},
     "q-fang4-pro": {"diagram": [
         "BWWWWB...", "BW..WB...", "BW..WB...", "BWWWWB...", "BBBBBB...",
         ".........", ".........", ".........", ".........",
     ], "marks": []},
+    "q-kill-order": {"diagram": PUZZLES["straight3_pro"]["diagram"],
+                     "marks": [{"x": 2, "y": 0, "kind": "ring"}]},
+    "q-life": {"diagram": PUZZLES["ding4_live_pro"]["diagram"],
+               "marks": [{"x": 3, "y": 0, "kind": "ring"}]},
+    "q-eff": {"diagram": [
+        ".........", ".........", "..B...B..", ".........", ".........",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 4, "y": 1, "kind": "note", "label": "空"}]},
+    "q-bigpoint": {"diagram": PUZZLES["double_atari_pro"]["diagram"],
+                   "marks": [{"x": 3, "y": 0, "kind": "note", "label": "急"},
+                             {"x": 6, "y": 6, "kind": "note", "label": "大"}]},
+    "q-joseki": {"diagram": [
+        ".........", ".........", "..BB.....", "..B.WW...", "....W....",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 1, "y": 1, "kind": "note", "label": "地"},
+                 {"x": 5, "y": 4, "kind": "note", "label": "势"}]},
+    "q-tenuki": {"diagram": [
+        ".........", ".........", "..BB.....", "..B.WW...", "....W....",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 6, "y": 2, "kind": "ring"}]},
+    "q-endgame": {"diagram": [
+        ".........", ".........", "..BB.WW..", ".........", ".........",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 4, "y": 2, "kind": "ring"}]},
+    "q-endgame2": {"diagram": [
+        ".........", ".........", "..BB.WW..", ".........", ".........",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 4, "y": 2, "kind": "note", "label": "值"}]},
+    "q-review": {"diagram": PUZZLES["ladder_basic"]["diagram"],
+                 "marks": [{"x": 3, "y": 4, "kind": "good"}, {"x": 5, "y": 3, "kind": "bad"}]},
+    "q-semeai": {"diagram": [
+        ".........", ".........", ".BBBB....", ".........", ".WWWW....",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 1, "y": 3, "kind": "note", "label": "公"},
+                 {"x": 2, "y": 3, "kind": "note", "label": "公"},
+                 {"x": 3, "y": 3, "kind": "note", "label": "公"},
+                 {"x": 4, "y": 3, "kind": "note", "label": "公"}]},
     "q-semeai2": {"diagram": [
         "BBBBBBB..", "BWWWWWB..", "BW.W.WB..", "BWWWWWB..", "BBBBBBB..",
         ".........", ".........", ".........", ".........",
     ], "marks": []},
+    "q-plan": {"diagram": [
+        ".........", ".........", ".........", ".........", ".........",
+        ".........", ".........", ".........", ".........",
+    ], "marks": [{"x": 2, "y": 2, "kind": "note", "label": "题"},
+                 {"x": 4, "y": 4, "kind": "note", "label": "战"},
+                 {"x": 6, "y": 6, "kind": "note", "label": "复"}]},
 }
 for _qid, _ex in _QUIZ_EXTRA.items():
     QUIZZES[_qid].update(_ex)
