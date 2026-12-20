@@ -856,9 +856,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    port = int(os.environ.get("GO_PORT", CFG["port"]))
-    url = f"http://127.0.0.1:{port}/"
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    # 本地默认 127.0.0.1:GO_PORT(8772)；云端/容器注入 PORT 时监听 0.0.0.0:PORT
+    cloud_port = os.environ.get("PORT")
+    port = int(cloud_port or os.environ.get("GO_PORT") or CFG["port"])
+    host = os.environ.get("GO_HOST") or ("0.0.0.0" if cloud_port else "127.0.0.1")
+    url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}/"
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except Exception:
+        pass
+    srv = ThreadingHTTPServer((host, port), Handler)
     print("=" * 62)
     print("  两人围棋 · AlphaZero 对弈台")
     print(f"  端口 {port}  {url}")

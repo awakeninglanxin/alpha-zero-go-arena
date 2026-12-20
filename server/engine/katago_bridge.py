@@ -28,7 +28,7 @@ def _default_base():
 class KataGoBridge:
     def __init__(self, base=None, timeout=90, gpu=None):
         self.base = base or _default_base()
-        self.exe = os.path.join(self.base, "katago", "katago.exe")
+        self.exe = os.path.join(self.base, "katago", "katago.exe" if os.name == "nt" else "katago")
         self.cfg = os.path.join(self.base, "analysis_local.cfg")
         self.model = os.path.join(self.base, "net.txt.gz")
         self.timeout = timeout
