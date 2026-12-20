@@ -311,3 +311,31 @@ POST /api/kids/reset                           # 清空进度
 | 难度档 / 分析深度适配 GPU | 新增 `server/engine/compute.py`：启动探测 `torch.cuda` 与 `third_party/katago_gpu/katago.exe`；有 GPU 时（1）KataGo 自动换 CUDA 可执行文件 + 可选 `net_gpu.txt.gz`，（2）内置 AZNet `Net.to("cuda")`（CPU 搜索树/规则 + GPU 前向），（3）难度档访问数 ×3（`config.json.gpu.visitMultiplier`；档 1 24→72 … 档 5 800→2400）、讲解深度 ×3、内置 19 路上限 120→800；（4）状态栏/下拉显示「GPU 加速」。无 GPU 时数值与旧版完全一致（`tests/test_all.py` 100/100）。 |
 | 自对弈闭环打磨（温度 / KL / 访问数退火） | `server/selfplay.py`：`anneal()`（cosine/linear/exp）、`move_temperature()`（前 N 手指数退火）、`KLController`（实测 `KL(π_visit‖p_prior)` 自适应调根节点 Dirichlet 噪声 eps，目标 `--kl-start→--kl-end` 退火）、`--visits-start→--visits-end`；`--device auto/cuda`；每轮写 `models/selfplay_metrics_<n>.jsonl`；`Net.ensure_torch(device=…)` / `Net.to()`。 |
 | KataGo 蒸馏 + GPU 训练 | `train/collect_distill.py`（采集教师 policy/value 为 `.npz` 分片，纯标准库，已本地冒烟）；`train/train_distill.py`（PyTorch 训练：warmup+余弦 LR、AMP、验证集 top-1/MSE/KL 指标、`metrics.jsonl`、保存 `latest_<n>.pt` 兼容 `Net` 加载）；`docs/GPU蒸馏_环境配置_AutoDL.md`（显卡/镜像选择、KataGo CUDA、教师网下载、采集/训练/自对弈命令）。 |
+
+## 十三、2026-12-20 追加：专业训练指导教程 · 题图补齐 · 进度续做不重置 · 默认全勾
+
+### 13.1 专业训练指导教程（新 tab：`🏆 专业训练`）
+
+| 项 | 内容 |
+|---|---|
+| 入口 | 顶部模式栏第三个 tab（`data-tab="pro"`，`web/index.html` #proView，`web/pro.js` 独立视图；`localStorage "go.tab"` 记忆） |
+| 课程 | `server/pro_curriculum.py`：5 阶段（P1 计算基本功 / P2 手筋与战斗 / P3 死活与眼形 / P4 全局与官子 / P5 复盘与训练体系）× 13 讲 = **30 道练习**（7 道手筋/死活例题：征子、双叫吃、倒扑、接不归、直三、曲三、丁四做活 + 21 道专业概念题 + 2 个实战入口） |
+| 讲义 | 每讲 3 条知识卡 + 2 段精读讲义（`cards` / `guide`）；未选课时右栏显示「专业训练总纲」：5 阶段路线、每周训练计划、AI 复盘四步法（`META`） |
+| 引擎 | `server/pro_trainer.py` `ProTrainer(KidsTrainer)` 复用少儿训练的会话/判定/计星/落盘引擎，只换题库与进度文件 `data/pro_progress.json`；称号按星数：级位起步 → 业余 5 级 → 业余 1 级 → 业余初段 → 业余 2 段 → 业余 3 段（满分 90★） |
+| 接口 | `GET /api/pro/curriculum`、`GET /api/pro/progress`、`POST /api/pro/{lesson,answer,hint,reveal,next,reset}` |
+| 实战入口 | P5 两讲可一键进入 9 路（难度 3 档）/13 路（难度 4 档）实战：`startKidsDuel` 新增 `difficulty` 参数，自动切难度后开局 |
+
+### 13.2 题目说明 / 配图 / 进度
+
+| 需求 | 实现 |
+|---|---|
+| 「右边题目在哪？」 | 少儿训练的 `.kids-cur`（题目说明 + 目标 + 星规）从右栏移到中间栏**棋盘正上方**（`#kidCurBox`），专业 tab 同样把 `#proCurBox` 放棋盘上方；右栏只留「本课要点 / 讲义 + 成就」；提示文案里的「右边」全部改为「棋盘上方」。1100px 窄屏也在首屏可见。 |
+| 「好多题都没有图」 | 少儿 11 道选项题中 9 道补了配图（`kids_curriculum.py` `_QUIZ_EXTRA`：禁入点 / 打劫 / 双吃 / 倒扑 / 接不归 / 方四 / 两只真眼 / 星位 / 金角）；专业 21 道概念题中 6 道配图。`KidsTrainer._public` 为带图 quiz 返回 `size/stones/marks`；前端选项图显示棋盘但**不可点击落子**（`canClickBoard` 排除 quiz），答错/看答案后底图标记保留。 |
+| 「完成课本后进度不要下次重置」 | ① `_record` 改为幂等计分：每题只记最高星、本课星级=明细求和，复习重做不再重复加星；② 进度加 `last`，`start_lesson` 自动从第一道未做题续做，整课完成后再进 = 复习模式（不清空/不扣分）；③ 前端 `show()` 自动接上上次未学完的课；④ **测试隔离**：`GO_DATA_DIR` 可把进度目录指到临时目录，`_ui_test.cjs` 自启 8773 独立服务，不再调用真实服务的 `/api/kids/reset` 清掉用户进度（`GO_NO_BROWSER=1` 可禁止测试时弹窗）。 |
+| 「默认网页都打勾」 | `chk3d / chkHeat / chkAuto / chkOwn / chkAid` 默认全部 `checked`；显示选项整包存 `localStorage "go.display.v2"`，旧 key（`go.view3d`/`go.aid`）不再读取，只有用户手动取消才记 false。 |
+
+### 13.3 文件与验收
+
+- 新增：`server/pro_curriculum.py`、`server/pro_trainer.py`、`web/pro.js`、`tests/_ui_pro_test.cjs`
+- 修改：`server/kids.py`（可插课程模块、续做/复习、幂等计星、quiz 配图、`/api/kids|pro` 通用 handle）、`server/app.py`（`GO_DATA_DIR`、PRO 路由、`GO_NO_BROWSER`）、`web/index.html`、`web/app.js`、`web/kids.js`、`web/style.css`、`tests/test_all.py`、`tests/_ui_test.cjs`
+- 验收：`tests/test_all.py` **129/129**（含专业课程 7 题合法 + 30 题自动通关 90★ + 续做/复习不重复计星 + 少儿配对/续做）；`tests/_ui_test.cjs` **28/28**；`tests/_ui_pro_test.cjs` **20/20**（专业总纲 / 征子三步 / 概念题配图 / 刷新不重置 / 自动续做 / 少儿题目位置+配图 / 1100px 窄屏 / 默认全勾）。截图 `tests/_pro1_*.png`。

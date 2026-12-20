@@ -46,18 +46,27 @@ scp -P <端口> -r "D:/AAA我的文件/alpha zero围棋" root@<AutoDL主机>:/ro
 在实例终端：
 
 ```bash
-mkdir -p /root/autodl-tmp/gozl/third_party/katago_gpu && cd /root/autodl-tmp/gozl/third_party
+mkdir -p /root/autodl-tmp/gozl/third_party/katago_gpu && cd /root/autodl-tmp/gozl/third_party/katago_gpu
 # 资产名以 GitHub Releases 实际为准（CUDA + cuDNN 版本要和镜像里的一致）
-wget https://github.com/lightvector/KataGo/releases/download/v1.19.0/katago-v1.19.0-cuda12.1-cudnn8.9.7-linux-x64+bs50.zip
-unzip -o katago-v1.19.0-cuda12.1-cudnn8.9.7-linux-x64+bs50.zip -d katago_gpu_tmp
-ls katago_gpu_tmp        # 里面应有 katago 可执行文件
-# 找到解压出来的 katago 后软链为标准路径（下面命令按实际解压结果调整）
-ln -sf /root/autodl-tmp/gozl/third_party/katago_gpu_tmp/katago /root/autodl-tmp/gozl/third_party/katago_gpu/katago
-chmod +x /root/autodl-tmp/gozl/third_party/katago_gpu/katago
+# PyTorch 2.8 / CUDA 12.8 镜像用 cuda12.8-cudnn9.8.0
+wget https://github.com/lightvector/KataGo/releases/download/v1.19.0/katago-v1.19.0-cuda12.8-cudnn9.8.0-linux-x64+bs50.zip -O katago.zip
+unzip -o katago.zip
+chmod +x katago
 ```
 
-> 如果解压出来是别的版本号：在 GitHub Releases 页找 `cuda12.x` 且 cuDNN 匹配镜像的那一个 zip 即可，逻辑相同。
-> 自检：`third_party/katago_gpu/katago version` 能打印版本号。
+> ⚠️ **2026-12-20 实测**：v1.19.0 的 Linux `katago` 文件是 **AppImage** 格式（直接运行会报
+> `Cannot mount AppImage / fuse: device not found`，AutoDL 容器没有 FUSE）。
+> 不要直接执行它，先解包再运行（零权限、无需 FUSE）：
+>
+> ```bash
+> ./katago --appimage-extract          # 解出 squashfs-root/
+> # 真正的可执行入口（自带 LD_LIBRARY_PATH 指向包内 CUDA/cuDNN 库）：
+> third_party/katago_gpu/squashfs-root/AppRun version
+> # 采集/对弈时 --katago 就传这个 AppRun 的绝对路径
+> #   --katago /root/autodl-tmp/gozl/third_party/katago_gpu/squashfs-root/AppRun
+> ```
+>
+> 自检：`AppRun version` 输出 `KataGo v1.19.0 ... Using CUDA backend` 即成功。
 
 ### 3) 下载教师网络（选一个）
 

@@ -22,6 +22,7 @@
 from __future__ import annotations
 import json
 import os
+import math
 import random
 import sys
 import threading
@@ -46,6 +47,7 @@ from engine import (                                    # noqa: E402
     handicap_points, handicap_allowed,
 )
 from kids import KidsTrainer                              # noqa: E402
+from pro_trainer import ProTrainer                        # noqa: E402
 
 # ---------------------------------------------------------------- GPU 探测（一次，启动时）
 GPU = compute.detect_gpu()
@@ -127,6 +129,18 @@ def _builtin_cap(n):
     return int(tab.get(str(n), tab.get("default", 120)))
 
 
+def _mcts_cfg():
+    """内置 MCTS 运行参数（config.json.mcts）：CPU 串行、GPU 批处理；两者共用同一套搜索规则。"""
+    m = CFG.get("mcts", {})
+    batch = m.get("batchSizeGpu", 8) if _gpu_on() else m.get("batchSizeCpu", 1)
+    return {
+        "quiesce_plies": int(m.get("quiescePlies", 1)),
+        "batch_size": max(1, int(batch)),
+        "virtual_loss": float(m.get("virtualLoss", 1.0)),
+        "reuse_tree": bool(m.get("reuseTree", True)),
+    }
+
+
 def _blunder(lv, handicap):
     """有效失误率（唯一权威公式）：难度档基线 + 自动放水滑条叠加。
 
@@ -171,8 +185,9 @@ class Arena:
         self.net = Net(n=CFG["defaultSize"])
         if GPU.get("torch_cuda"):
             self.net.to("cuda")          # 有显卡：网络前向放 GPU，MCTS/规则/战术特征仍在 CPU
-        self.builtin = BuiltinEngine(self.net)
-        self.mcts = MCTS(self.net)
+        _mk = _mcts_cfg()
+        self.builtin = BuiltinEngine(self.net, mcts_kwargs=_mk)
+        self.mcts = MCTS(self.net, **_mk)
         self.katago = None
         self.katago_reason = ""
         self._init_katago()
@@ -242,8 +257,9 @@ class Arena:
         self.resigned = None
         self.last_info = ""
         self.net = Net(n=n)
-        self.builtin = BuiltinEngine(self.net)
-        self.mcts = MCTS(self.net)
+        _mk = _mcts_cfg()
+        self.builtin = BuiltinEngine(self.net, mcts_kwargs=_mk)
+        self.mcts = MCTS(self.net, **_mk)
         return self.state()
 
     def push_undo(self):
@@ -393,19 +409,44 @@ class Arena:
         return out
 
     # ---------------------------------------------------------- 导师
+    def _opp_visits(self, lv, eng, n):
+        """当前难度档 AI 实际会用的访问数（与 ai_move 里的上限一致）。"""
+        if eng is self.katago:
+            cap = 1600 if _gpu_on() else 400
+            return max(80, min(int(lv["visits"]), cap))
+        return min(int(lv["visits"]), _builtin_cap(n))
+
+    def _mentor_budget(self, lv_eff, depth, eng, n):
+        """导师算力必须严格高于当前难度档的 AI：max(讲解深度, 对手实际访问数 × 强度倍率)。"""
+        opp_v = self._opp_visits(lv_eff, eng, n)
+        mult = float(CFG.get("mentor", {}).get("strengthMultiplier", 1.5))
+        visit = max(int(depth["visits"]), int(math.ceil(opp_v * mult)))
+        if visit <= opp_v:
+            visit = opp_v + max(16, int(round(opp_v * 0.25)))
+        return {"visits": visit, "oppVisits": opp_v, "depthVisits": int(depth["visits"]),
+                "multiplier": mult,
+                "ratio": round(visit / max(1, opp_v), 2),
+                "stronger": bool(visit > opp_v),
+                "rule": "导师访问数 = max(讲解深度, AI 本档实际访问数 × 强度倍率)，"
+                        "保证建议比当前对手看得更深。"}
+
     def analyze(self, top_k=None, pv_len=None):
         eng = self.active_engine()
         depth = _eff_analysis(self.depth)
         lv_eff = _eff_diff(self.difficulty)
+        mi = self._mentor_budget(lv_eff, depth, eng, self.board.n)
         mentor = Mentor(self.board.clone(), eng)
         try:
-            out = mentor.analyze(visits=depth["visits"],
+            out = mentor.analyze(visits=mi["visits"],
                                  top_k=int(top_k or CFG["topK"]),
                                  pv_len=int(pv_len or CFG["pvLen"]),
                                  difficulty=lv_eff,
-                                 blunder=_blunder(lv_eff, self.handicap))
+                                 blunder=_blunder(lv_eff, self.handicap),
+                                 handicap=self.handicap,
+                                 weights=CFG.get("mentor", {}).get("surpriseWeights"))
             out["depth"] = depth["key"]
             out["depthName"] = depth["name"]
+            out["mentorInfo"] = mi
             out["error"] = ""
             return out
         except Exception as e:
@@ -413,12 +454,16 @@ class Arena:
             self.last_error = msg
             if eng is self.katago:                     # 引擎异常 → 自动降级再试一次
                 try:
+                    mi2 = self._mentor_budget(lv_eff, depth, self.builtin, self.board.n)
                     out = Mentor(self.board.clone(), self.builtin).analyze(
-                        visits=depth["visits"], top_k=CFG["topK"], pv_len=CFG["pvLen"],
+                        visits=mi2["visits"], top_k=CFG["topK"], pv_len=CFG["pvLen"],
                         difficulty=lv_eff,
-                        blunder=_blunder(lv_eff, self.handicap))
+                        blunder=_blunder(lv_eff, self.handicap),
+                        handicap=self.handicap,
+                        weights=CFG.get("mentor", {}).get("surpriseWeights"))
                     out["depth"] = depth["key"]
                     out["depthName"] = depth["name"]
+                    out["mentorInfo"] = mi2
                     out["error"] = f"KataGo 不可用已自动降级（{msg}）"
                     return out
                 except Exception:
@@ -462,7 +507,10 @@ class Arena:
 
 
 ARENA = Arena()
-KIDS = KidsTrainer()
+# 进度目录：默认 <项目>/data；测试/多实例可用 GO_DATA_DIR 隔离，避免测试把真实进度清掉
+DATA_DIR = os.environ.get("GO_DATA_DIR") or os.path.join(ROOT, "data")
+KIDS = KidsTrainer(data_path=os.path.join(DATA_DIR, "kids_progress.json"))
+PRO = ProTrainer(data_path=os.path.join(DATA_DIR, "pro_progress.json"))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -540,10 +588,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(lambda: ARENA.state())
         if p == "/api/config":
             return self._send(200, {"cfg": ARENA.cfg, "engine": ARENA.engine_info()})
-        if p == "/api/kids/curriculum":
+        if p == "/api/kids/curriculum" or p == "/api/kids/progress":
             return self._send(200, KIDS.handle(p, {}))
-        if p == "/api/kids/progress":
-            return self._send(200, KIDS.handle(p, {}))
+        if p == "/api/pro/curriculum" or p == "/api/pro/progress":
+            return self._send(200, PRO.handle(p, {}))
         return self._static(p)
 
     def do_POST(self):
@@ -552,6 +600,11 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/kids/"):
             try:
                 return self._send(200, KIDS.handle(p, d))
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        if p.startswith("/api/pro/"):
+            try:
+                return self._send(200, PRO.handle(p, d))
             except Exception as e:
                 return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
         if p == "/api/new":
@@ -612,11 +665,12 @@ def main():
     print(f"  引擎 {ARENA.engine_info()['label']}  |  KataGo: {ARENA.katago_reason}")
     print("  关闭本窗口即停止服务")
     print("=" * 62, flush=True)
-    # 铁律：服务起来就主动把网页打开，不等用户催
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    # 铁律：服务起来就主动把网页打开，不等用户催（测试/无人值守可设 GO_NO_BROWSER=1）
+    if not os.environ.get("GO_NO_BROWSER"):
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

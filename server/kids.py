@@ -85,7 +85,10 @@ def _wrong_gen(prob, move):
 
 
 class KidsTrainer:
-    def __init__(self, data_path=None):
+    def __init__(self, data_path=None, curriculum=None):
+        # curriculum: 课程模块（默认少儿 kids_curriculum；专业训练传 pro_curriculum）
+        # 两套课程共用同一套「会话 / 判定 / 计星 / 落盘」引擎，只是题库与进度文件不同。
+        self.KC = curriculum if curriculum is not None else KC
         self.path = data_path or DEFAULT_DATA
         self.lock = threading.RLock()
         self.progress = self._load()
@@ -94,7 +97,8 @@ class KidsTrainer:
     # ------------------------------------------------------------ 进度读写
     @staticmethod
     def _fresh():
-        return {"version": 1, "lessons": {}, "curated": {}, "totals": {"solved": 0, "stars": 0}}
+        return {"version": 1, "lessons": {}, "curated": {},
+                "totals": {"solved": 0, "stars": 0}, "last": None}
 
     def _load(self):
         try:
@@ -107,6 +111,8 @@ class KidsTrainer:
             base["curated"] = d.get("curated") or {}
             t = d.get("totals") or {}
             base["totals"] = {"solved": int(t.get("solved", 0)), "stars": int(t.get("stars", 0))}
+            last = d.get("last")
+            base["last"] = last if isinstance(last, dict) else None
             return base
         except Exception:
             return self._fresh()
@@ -123,7 +129,7 @@ class KidsTrainer:
 
     # ------------------------------------------------------------ 称号 / 成就
     def _level_done(self, lid):
-        lv = next((x for x in KC.LEVELS if x["id"] == lid), None)
+        lv = next((x for x in self.KC.LEVELS if x["id"] == lid), None)
         if not lv:
             return False
         return all(self.progress["lessons"].get(ls["id"], {}).get("completed") for ls in lv["lessons"])
@@ -134,8 +140,8 @@ class KidsTrainer:
         tiers = [(120, "初段 · 小棋圣"), (80, "1 级 · 小高手"), (50, "5 级 · 小棋士"),
                  (25, "10 级 · 小学员"), (8, "15 级 · 小萌芽"), (0, "启蒙 · 小萌新")]
         title = next(t for th, t in tiers if stars >= th)
-        total_lessons = sum(len(lv["lessons"]) for lv in KC.LEVELS)
-        done_lessons = sum(1 for lv in KC.LEVELS for ls in lv["lessons"]
+        total_lessons = sum(len(lv["lessons"]) for lv in self.KC.LEVELS)
+        done_lessons = sum(1 for lv in self.KC.LEVELS for ls in lv["lessons"]
                            if self.progress["lessons"].get(ls["id"], {}).get("completed"))
         return {"title": title, "stars": stars, "solved": solved,
                 "doneLessons": done_lessons, "totalLessons": total_lessons}
@@ -159,10 +165,10 @@ class KidsTrainer:
         with self.lock:
             levels = []
             passed, total_items = 0, 0
-            for lv in KC.LEVELS:
+            for lv in self.KC.LEVELS:
                 lessons = []
                 for ls in lv["lessons"]:
-                    items = KC.lesson_items(ls)
+                    items = self.KC.lesson_items(ls)
                     rec = self.progress["lessons"].get(ls["id"], {})
                     total = len(items)
                     solved = min(total, int(rec.get("solved", 0)))
@@ -179,18 +185,49 @@ class KidsTrainer:
                                "done": all(x["completed"] for x in lessons)})
             return {"ok": True, "levels": levels, "profile": self._profile(),
                     "achievements": self._achievements(),
+                    "meta": getattr(self.KC, "META", {}),
+                    "last": self.progress.get("last"),
                     "passed": passed, "totalItems": total_items}
 
     # ------------------------------------------------------------ 会话
+    @staticmethod
+    def _item_key(item, idx):
+        """每题在进度里的唯一键（与 _new_current 的 cur['key'] 保持一致）"""
+        if item["kind"] == "curated":
+            return item["pid"]
+        if item["kind"] == "quiz":
+            return item["qid"]
+        return str(idx)
+
+    def _lesson_keys(self, items):
+        return [self._item_key(it, i) for i, it in enumerate(items)]
+
+    def _save_last(self):
+        s = self.session
+        if not s:
+            return
+        self.progress["last"] = {"lessonId": s["lessonId"], "pos": s["pos"],
+                                 "key": (s.get("current") or {}).get("key")}
+        self._save()
+
     def start_lesson(self, lesson_id):
         with self.lock:
-            _lv, ls = KC.lesson_by_id(lesson_id)
+            _lv, ls = self.KC.lesson_by_id(lesson_id)
             if not ls:
                 return {"ok": False, "error": f"没有这节课：{lesson_id}"}
-            items = KC.lesson_items(ls)
-            self.session = {"lessonId": lesson_id, "items": items, "pos": 0,
-                            "solved": 0, "stars": 0, "done": False, "current": None}
+            items = self.KC.lesson_items(ls)
+            keys = self._lesson_keys(items)
+            rec = self.progress["lessons"].get(lesson_id, {})
+            done = rec.get("items") or {}
+            # 自动续做：从第一道「没做过的题」接着来，之前做过的题不再要求重做；
+            # 整课都做完了 → 进入复习模式（重做只刷新最高星，不会清空/重复累计记录）。
+            start_pos = next((i for i, k in enumerate(keys) if k not in done), 0)
+            review = bool(keys) and all(k in done for k in keys)
+            self.session = {"lessonId": lesson_id, "items": items, "pos": start_pos,
+                            "solved": sum(1 for k in keys if k in done), "stars": 0,
+                            "done": False, "review": review, "current": None}
             self._new_current()
+            self._save_last()
             return {"ok": True, **self._payload()}
 
     def _new_current(self):
@@ -206,15 +243,15 @@ class KidsTrainer:
             s["current"] = self._curated_current(item["pid"])
         elif kind == "quiz":
             s["current"] = {"kind": "quiz", "key": item["qid"], "qid": item["qid"],
-                            "shuffled": KC.quiz_shuffled(item["qid"]),
+                            "shuffled": self.KC.quiz_shuffled(item["qid"]),
                             "hints": 0, "wrong": 0, "solved": False}
         else:
             s["current"] = {"kind": "action", "key": str(pos), "item": item,
                             "hints": 0, "wrong": 0, "solved": False}
 
     def _curated_current(self, pid):
-        pz = KC.PUZZLES[pid]
-        b = KC.parse_diagram(pz["diagram"])
+        pz = self.KC.PUZZLES[pid]
+        b = self.KC.parse_diagram(pz["diagram"])
         kid = pz.get("kidColor", "B")
         b.to_play = BLACK if kid == "B" else WHITE
         lines = [[b.gtp_to_idx(m) for m in ln] for ln in pz["lines"]]
@@ -248,10 +285,16 @@ class KidsTrainer:
                 "stepHint": pz.get("stepHint", ""), "lastMove": b.last_move,
             }
         if cur["kind"] == "quiz":
-            q = KC.QUIZZES[cur["qid"]]
+            q = self.KC.QUIZZES[cur["qid"]]
+            stones, size = [], 0
+            if q.get("diagram"):
+                if isinstance(q["diagram"], list):
+                    size = len(q["diagram"])
+                    stones = list(self.KC.parse_diagram(q["diagram"]).stones)
             return {"id": cur["qid"], "type": "quiz", "title": q["title"],
                     "instruction": q["instruction"], "goal": "选择正确答案",
-                    "size": 0, "stones": [], "toPlay": "", "kidColor": "",
+                    "size": size, "stones": stones, "toPlay": "", "kidColor": "",
+                    "marks": q.get("marks") or [],
                     "options": [o["text"] for o in cur["shuffled"]],
                     "optionKind": "choice", "stepIndex": 0, "stepTotal": 1}
         it = cur["item"]
@@ -266,17 +309,19 @@ class KidsTrainer:
         if not s:
             return {"lesson": None, "session": None, "problem": None, "progress": self._profile()}
         cur = s["current"]
-        lv, ls = KC.lesson_by_id(s["lessonId"])
+        lv, ls = self.KC.lesson_by_id(s["lessonId"])
         rec = self.progress["lessons"].get(s["lessonId"], {})
         total = len(s["items"])
         lesson = {"id": ls["id"], "title": ls["title"], "icon": ls["icon"],
                   "subtitle": ls["subtitle"], "levelName": lv["name"], "cards": ls["cards"],
+                  "guide": ls.get("guide", []), "summary": ls.get("summary", ""),
                   "total": total, "solved": min(total, int(rec.get("solved", 0))),
                   "stars": int(rec.get("stars", 0)),
                   "completed": bool(rec.get("completed"))}
         return {"lesson": lesson,
                 "session": {"pos": s["pos"], "total": total, "solved": s["solved"],
-                            "stars": s["stars"], "done": bool(s["done"])},
+                            "stars": s["stars"], "done": bool(s["done"]),
+                            "review": bool(s.get("review"))},
                 "problem": self._public(cur) if cur else None,
                 "progress": self._profile()}
 
@@ -294,22 +339,29 @@ class KidsTrainer:
             lid, {"solved": 0, "stars": 0, "completed": False, "items": {}})
         items = rec.setdefault("items", {})
         key = cur["key"]
-        if key not in items:
+        prev = items.get(key)
+        if prev is None:
+            # 第一次做对这道题：题数、总题数 +1
             rec["solved"] = int(rec.get("solved", 0)) + 1
-            items[key] = stars
+            items[key] = int(stars)
+            s["solved"] = int(s.get("solved", 0)) + 1
+            self.progress["totals"]["solved"] = int(self.progress["totals"].get("solved", 0)) + 1
+            gained = int(stars)
         else:
-            items[key] = max(int(items[key]), stars)
-        rec["stars"] = int(rec.get("stars", 0)) + stars
-        s["solved"] += 1
-        s["stars"] += stars
+            # 复习/重做：只保留最高星，只补发提升的差额（不会把旧记录清零，也不会重复刷星）
+            best = max(int(prev), int(stars))
+            gained = max(0, best - int(prev))
+            items[key] = best
+        # 本课星级 = 每题最高星之和（从明细汇总，天然幂等）
+        rec["stars"] = sum(int(v) for v in items.values())
+        self.progress["totals"]["stars"] = int(self.progress["totals"].get("stars", 0)) + gained
+        s["stars"] = int(s.get("stars", 0)) + int(stars)
         if len(items) >= len(s["items"]):
             rec["completed"] = True
             s["done"] = True
         if cur["kind"] == "curated":
-            prev = int(self.progress["curated"].get(cur["pid"], 0))
-            self.progress["curated"][cur["pid"]] = max(prev, stars)
-        self.progress["totals"]["solved"] = int(self.progress["totals"].get("solved", 0)) + 1
-        self.progress["totals"]["stars"] = int(self.progress["totals"].get("stars", 0)) + stars
+            prev_c = int(self.progress["curated"].get(cur["pid"], 0))
+            self.progress["curated"][cur["pid"]] = max(prev_c, stars)
         self._save()
 
     def _result(self, correct, solved, feedback="", marks=None, explain="", stars=0, extra=None):
@@ -457,7 +509,7 @@ class KidsTrainer:
                                     extra={"move": move, "replies": replies})
             # ---------------- 选择题
             if kind == "quiz":
-                q = KC.QUIZZES[cur["qid"]]
+                q = self.KC.QUIZZES[cur["qid"]]
                 try:
                     ci = int(data.get("choice"))
                 except Exception:
@@ -502,7 +554,8 @@ class KidsTrainer:
                         if pt is None and prob.get("answer_set"):
                             pt = prob["answer_set"][0]
                         if pt is not None:
-                            point = {"x": pt % 9, "y": pt // 9}
+                            _n = prob["board"].n
+                            point = {"x": pt % _n, "y": pt // _n}
             elif cur["kind"] == "curated":
                 pz = cur["puzzle"]
                 text = pz.get("hint", "")
@@ -515,11 +568,12 @@ class KidsTrainer:
                         if act:
                             pt = cur["lines"][act[0]][cur["step"]]
                     if pt is not None:
-                        point = {"x": pt % 9, "y": pt // 9}
+                        _n = cur["board"].n
+                        point = {"x": pt % _n, "y": pt // _n}
                 if cur["step"] > 0:
                     text = pz.get("stepHint", text)
             elif cur["kind"] == "quiz":
-                text = KC.QUIZZES[cur["qid"]].get("hint", "")
+                text = self.KC.QUIZZES[cur["qid"]].get("hint", "")
             else:
                 text = "点下面的按钮开始实战吧！"
             return {"ok": True, "level": lv, "text": text, "point": point,
@@ -561,9 +615,10 @@ class KidsTrainer:
                 act = [i for i in cur["active"] if len(cur["lines"][i]) > cur["step"]]
                 if act:
                     pt = cur["lines"][act[0]][cur["step"]]
-                    marks = [{"x": pt % 9, "y": pt // 9, "kind": "hint"}]
+                    _n = b.n
+                    marks = [{"x": pt % _n, "y": pt // _n, "kind": "hint"}]
             elif cur["kind"] == "quiz":
-                q = KC.QUIZZES[cur["qid"]]
+                q = self.KC.QUIZZES[cur["qid"]]
                 explain = q.get("explain", "")
                 for i, o in enumerate(cur["shuffled"]):
                     if o["ok"]:
@@ -592,6 +647,7 @@ class KidsTrainer:
                 return {"ok": True, "needSolve": False, "finished": True, **self._payload()}
             s["pos"] += 1
             self._new_current()
+            self._save_last()
             return {"ok": True, "needSolve": False, "finished": False, **self._payload()}
 
     def reset(self):
@@ -605,24 +661,33 @@ class KidsTrainer:
     def handle(self, path, data):
         try:
             data = data if isinstance(data, dict) else {}
-            if path == "/api/kids/curriculum":
+            prefix = ""
+            if path.startswith("/api/kids/"):
+                prefix = "/api/kids/"
+            elif path.startswith("/api/pro/"):
+                prefix = "/api/pro/"
+            if not prefix:
+                return {"ok": False, "error": "未知接口"}
+            act = path[len(prefix):]
+            if act == "curriculum":
                 return self.curriculum()
-            if path == "/api/kids/lesson":
+            if act == "lesson":
                 return self.start_lesson(str(data.get("lessonId", "")))
-            if path == "/api/kids/answer":
+            if act == "answer":
                 return self.answer(data)
-            if path == "/api/kids/next":
+            if act == "next":
                 return self.next_item()
-            if path == "/api/kids/hint":
+            if act == "hint":
                 return self.hint()
-            if path == "/api/kids/reveal":
+            if act == "reveal":
                 return self.reveal()
-            if path == "/api/kids/reset":
+            if act == "reset":
                 return self.reset()
-            if path == "/api/kids/progress":
+            if act == "progress":
                 with self.lock:
                     return {"ok": True, "profile": self._profile(),
-                            "achievements": self._achievements()}
+                            "achievements": self._achievements(),
+                            "last": self.progress.get("last")}
             return {"ok": False, "error": "未知接口"}
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}

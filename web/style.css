@@ -337,3 +337,25 @@ body.tab-kids .main, body.tab-kids .hd-r { display: none; }
 @media (max-width: 940px) {
   .kids-grid { grid-template-columns: 1fr; }
 }
+
+/* ====================================================================
+   专业训练指导教程（pro tab）：沿用 kids 布局，独立配色与讲义样式
+   ==================================================================== */
+body.tab-pro .main, body.tab-pro .hd-r { display: none; }
+.pro-view[hidden] { display: none; }
+.kids-board-panel .kids-cur { margin: 6px 0 10px; }
+body.tab-pro .kids-cur, body.tab-kids .kids-cur { background: #fffdf7; }
+.pro-profile { border-color: #c7d2fe; background: #f5f7ff; }
+.pro-profile .kp-lbl { color: #3730a3; }
+.pro-profile .kp-bar { background: #c7d2fe; }
+.pro-profile .kp-bar i { background: #4f46e5; }
+.pro-intro { font-size: 12.5px; color: #374151; line-height: 1.85; margin: 0 0 10px; }
+.pro-guide { margin-top: 10px; }
+.pguide { border: 1px solid #e0e7ff; border-left: 3px solid #4f46e5; background: #f8faff;
+          border-radius: 8px; padding: 8px 10px; margin-top: 7px; }
+.pguide h4 { margin: 0 0 4px; font-size: 12.5px; color: #312e81; }
+.pguide p { margin: 0; font-size: 12.5px; color: #374151; line-height: 1.8; }
+.pro-view .kids-type.ty-ladder, .pro-view .kids-type.ty-double_atari { background: #0f766e; }
+.pro-view .klesson.active { border-color: #4f46e5; background: #eef2ff; box-shadow: inset 3px 0 0 #4f46e5; }
+.pro-view .kids-cur-head span { background: #4f46e5; }
+.pro-view .kids-cur-head b { color: #1e1b4b; }

@@ -32,6 +32,7 @@
   <nav class="tabs" id="mainTabs" aria-label="模式切换">
     <button class="tab active" type="button" data-tab="duel">⚔ 对弈台</button>
     <button class="tab" type="button" data-tab="kids">🎓 少儿训练</button>
+    <button class="tab" type="button" data-tab="pro">🏆 专业训练</button>
     <span class="tab-note" id="tabNote">对弈：AlphaZero 导师陪你下棋，每步给胜率与 3 步变化</span>
   </nav>
 
@@ -107,7 +108,7 @@
         <label>我执 <select id="selHuman"><option value="B">黑（先手）</option><option value="W">白（后手）</option></select></label>
         <label>贴目 <select id="selKomi"><option value="7.5">7.5 目</option><option value="6.5">6.5 目</option><option value="0.5">0.5 目</option></select></label>
         <label>让子 <select id="selHandicap"><option value="0">0（不让子）</option></select></label>
-        <label class="chk"><input type="checkbox" id="chk3d"> 3D 立体棋盘</label>
+        <label class="chk"><input type="checkbox" id="chk3d" checked> 3D 立体棋盘</label>
         <button id="btnNew" class="btn btn-primary wide">开新局</button>
       </div>
       <div class="fgroup">
@@ -130,8 +131,8 @@
         <span class="gtitle">显示</span>
         <label class="chk"><input type="checkbox" id="chkHeat" checked> 标出候选胜率</label>
         <label class="chk"><input type="checkbox" id="chkAuto" checked> 自动讲解</label>
-        <label class="chk"><input type="checkbox" id="chkOwn"> 显示领地</label>
-        <label class="chk" title="棋块旁显示气数（≤2 气标红/橙），禁入点标 ✕"><input type="checkbox" id="chkAid"> 少儿辅助（气数 / 禁入点）</label>
+        <label class="chk"><input type="checkbox" id="chkOwn" checked> 显示领地</label>
+        <label class="chk" title="棋块旁显示气数（≤2 气标红/橙），禁入点标 ✕"><input type="checkbox" id="chkAid" checked> 少儿辅助（气数 / 禁入点）</label>
       </div>
       <div class="fgroup">
         <span class="gtitle">操作</span>
@@ -169,6 +170,13 @@
           <b id="kidLessonName">—</b>
           <span class="kids-dots" id="kidDots"></span>
         </div>
+        <!-- 题目说明直接放在棋盘正上方，窄屏也不会被挤到看不到的地方 -->
+        <div class="kids-cur" id="kidCurBox">
+          <div class="kids-cur-head"><span id="kidCurBadge">题目</span><b id="kidCurTitle">—</b></div>
+          <p class="kids-instruction" id="kidInstruction">在左边选一节课，就可以开始闯关啦。</p>
+          <p class="kids-goal" id="kidGoal"></p>
+          <div class="kids-star-rule" id="kidStarsLive"></div>
+        </div>
         <div class="board-host kids-board-host"><svg id="kidsBoard" class="board-svg" viewBox="0 0 620 620"></svg></div>
         <div class="kids-options" id="kidOptions"></div>
         <div class="kids-feedback" id="kidFeedback">从左边选一节课，就可以开始闯关啦！</div>
@@ -182,12 +190,6 @@
 
       <!-- 右：当前题目说明 + 本课要点 + 成就 -->
       <aside class="panel kids-info-panel">
-        <div class="kids-cur">
-          <div class="kids-cur-head"><span id="kidCurBadge">题目</span><b id="kidCurTitle">—</b></div>
-          <p class="kids-instruction" id="kidInstruction">在左边选一节课，就可以开始闯关啦。</p>
-          <p class="kids-goal" id="kidGoal"></p>
-          <div class="kids-star-rule" id="kidStarsLive"></div>
-        </div>
         <h3 class="kids-cards-title">📖 本课要点</h3>
         <div class="kids-cards" id="kidCards"><p class="empty">选课后显示本课知识卡。</p></div>
         <details class="kids-ach-box" id="kidAchBox">
@@ -197,9 +199,75 @@
       </aside>
     </div>
   </section>
+
+  <!-- ===================== 专业训练指导教程（5 阶段 13 讲 · 讲义 + 例题 + 自测 + 进度自动保存） ===================== -->
+  <section class="kids-view pro-view" id="proView" hidden>
+    <div class="kids-grid">
+      <!-- 左：专业训练档案 + 阶段路线 -->
+      <aside class="panel kids-side">
+        <div class="kids-profile pro-profile">
+          <div class="kp-top">
+            <span class="kp-lbl">我的专业训练档案</span>
+            <span class="kp-stars"><b id="proStars">0</b> ⭐</span>
+          </div>
+          <div class="kp-title" id="proTitle">级位起步</div>
+          <div class="kp-sub">已过关 <b id="proPassed">0</b>/<b id="proTotalItems">0</b> 题 · 课程 <b id="proDoneLessons">0</b>/<b id="proTotalLessons">0</b></div>
+          <div class="kp-bar"><i id="proPassBar"></i></div>
+        </div>
+        <div class="kids-levels" id="proLevels"></div>
+      </aside>
+
+      <!-- 中：题目说明（棋盘正上方） + 互动棋盘 + 选项 + 反馈 + 操作 -->
+      <section class="panel kids-board-panel">
+        <div class="kids-board-top">
+          <span class="kids-type" id="proTypeBadge">—</span>
+          <b id="proLessonName">—</b>
+          <span class="kids-dots" id="proDots"></span>
+        </div>
+        <div class="kids-cur" id="proCurBox">
+          <div class="kids-cur-head"><span id="proCurBadge">题目</span><b id="proCurTitle">—</b></div>
+          <p class="kids-instruction" id="proInstruction">从左边选一讲，开始系统训练。</p>
+          <p class="kids-goal" id="proGoal"></p>
+          <div class="kids-star-rule" id="proStarsLive"></div>
+        </div>
+        <div class="board-host kids-board-host"><svg id="proBoard" class="board-svg" viewBox="0 0 620 620"></svg></div>
+        <div class="kids-options" id="proOptions"></div>
+        <div class="kids-feedback" id="proFeedback">从左边选一讲，就可以开始学习啦！</div>
+        <div class="kids-actions">
+          <button class="btn kid-btn" id="proHint" type="button" disabled>💡 提示</button>
+          <button class="btn kid-btn" id="proReveal" type="button" disabled>👀 看答案</button>
+          <button class="btn btn-primary kid-btn" id="proNext" type="button" disabled>下一题 →</button>
+          <button class="btn kid-btn" id="proBack" type="button" hidden>← 返回课程</button>
+        </div>
+      </section>
+
+      <!-- 右：学习总纲（没选课时） / 本讲讲义（选课后） / 成就 -->
+      <aside class="panel kids-info-panel">
+        <div id="proOverview">
+          <h3 class="kids-cards-title">🧭 专业训练总纲</h3>
+          <p class="pro-intro" id="proIntro"></p>
+          <div class="kids-cards" id="proRoadmap"></div>
+          <h3 class="kids-cards-title">🗓️ 每周训练计划</h3>
+          <div class="kids-cards" id="proWeekly"></div>
+          <h3 class="kids-cards-title">🔍 AI 复盘四步法</h3>
+          <div class="kids-cards" id="proReview"></div>
+        </div>
+        <div id="proLessonInfo" hidden>
+          <h3 class="kids-cards-title">📖 本讲讲义</h3>
+          <div class="kids-cards" id="proCards"><p class="empty">选课后显示本讲讲义。</p></div>
+          <div class="pro-guide" id="proGuide"></div>
+        </div>
+        <details class="kids-ach-box" id="proAchBox">
+          <summary>🏅 我的专业成就</summary>
+          <div class="kids-ach" id="proAch"></div>
+        </details>
+      </aside>
+    </div>
+  </section>
 </div>
 <script src="board.js?v=__STAMP__"></script>
 <script src="kids.js?v=__STAMP__"></script>
+<script src="pro.js?v=__STAMP__"></script>
 <script src="app.js?v=__STAMP__"></script>
 </body>
 </html>

@@ -34,9 +34,17 @@
     for (var i = 0; i < 3; i++) s += i < n ? "★" : "☆";
     return s;
   }
+  // 带盘面的题（含配图的选项题）要显示棋盘；只有落子题允许点击棋盘作答
   function needsBoard(p) {
     return !!(p && p.stones && p.stones.length && p.kidColor &&
-      p.type !== "quiz" && p.type !== "action" && p.type !== "count_liberties");
+      p.type !== "action" && p.type !== "count_liberties");
+  }
+  function canClickBoard(p) {
+    return needsBoard(p) && p.type !== "quiz";
+  }
+  function withBaseMarks(extra) {
+    var base = (K.problem && K.problem.marks) ? K.problem.marks : [];
+    return base.concat(extra || []);
   }
   function feedback(text, kind) {
     var el = $("kidFeedback");
@@ -79,7 +87,7 @@
     var svg = $("kidsBoard");
     if (!svg) return;
     var p = K.problem;
-    var isTextOnly = !!(p && (p.type === "quiz" || p.type === "action"));
+    var isTextOnly = !!(p && (p.type === "action" || (p.type === "quiz" && !(p.stones && p.stones.length))));
     var host = svg.parentNode;
     if (host && host.classList && host.classList.contains("kids-board-host")) {
       host.style.display = isTextOnly ? "none" : "";
@@ -89,10 +97,11 @@
     if (isTextOnly) return;
     if (!p || !p.stones || !p.stones.length) { drawEmptyPrompt(svg); return; }
     var kid = p.kidColor || "B";
+    var isQuiz = p.type === "quiz";
     var st = {
       size: p.size, stars: STARS9, stones: p.stones,
-      lastMove: (p.lastMove === undefined ? -1 : p.lastMove),
-      human: kid, toPlay: kid
+      lastMove: (isQuiz || p.lastMove === undefined ? -1 : p.lastMove),
+      human: (isQuiz ? "" : kid), toPlay: (isQuiz ? "" : kid)
     };
     GoBoardView.draw(svg, st, { marks: K.marks || [] });
   }
@@ -282,7 +291,10 @@
     if (r.problem) {
       var same = K.problem && K.problem.id === r.problem.id && K.problem.type === r.problem.type;
       K.problem = r.problem;
-      if (!same) { K.solved = false; K.marks = []; K.lastChoice = -1; K.lastWasCorrect = false; K.revealIdx = -1; }
+      if (!same) {
+        K.solved = false; K.marks = (r.problem.marks || []).slice();
+        K.lastChoice = -1; K.lastWasCorrect = false; K.revealIdx = -1;
+      }
     }
     renderCur();
   }
@@ -307,7 +319,7 @@
     }
     if (r.already) { K.solved = true; setBtns(); return; }
     applyPayload(r);
-    K.marks = r.marks || [];
+    K.marks = withBaseMarks(r.marks);
     K.lastWasCorrect = !!r.correct;
     if (r.solved) {
       K.solved = true;
@@ -342,8 +354,14 @@
     K.lastChoice = -1; K.lastWasCorrect = false; K.revealIdx = -1;
     K.problem = null;
     applyPayload(r);
-    feedback("开始闯关！读一读右边的题目，再" +
-      (needsBoard(r.problem) ? "点击棋盘上的交叉点落子作答。" : "在下面选择答案。"), "info");
+    if (r.session && r.session.review) {
+      feedback("本课已经全部完成过啦～ 现在进入复习模式：重做只保留最高星，不会清空之前的记录。", "info");
+    } else if (r.session && r.session.pos > 0) {
+      feedback("已自动接上上次的进度：从第 " + (r.session.pos + 1) + " 题继续（前面做过的题已记录）。", "info");
+    } else {
+      feedback("开始闯关！先看棋盘上方的题目，再" +
+        (canClickBoard(r.problem) ? "点击棋盘上的交叉点落子作答。" : "在下面选择答案。"), "info");
+    }
     renderSide();
     drawBoard();
     setBtns();
@@ -352,7 +370,7 @@
 
   async function onBoardClick(idx) {
     if (K.busy || !K.problem || K.solved || K.finished) return;
-    if (!needsBoard(K.problem)) return;
+    if (!canClickBoard(K.problem)) return;
     K.busy = true; setBtns();
     var r = await api("/api/kids/answer", { move: idx });
     K.busy = false;
@@ -393,7 +411,7 @@
     if (!r || !r.ok) { feedback((r && r.error) || "操作失败", "err"); setBtns(); return; }
     K.revealIdx = (typeof r.answerIndex === "number") ? r.answerIndex : -1;
     applyPayload(r);
-    K.marks = r.marks || [];
+    K.marks = withBaseMarks(r.marks);
     K.solved = true; K.lastWasCorrect = true;
     feedback("👀 " + (r.feedback || "") + " " + (r.explain || "") +
       "  +" + (r.starsEarned || 1) + " ⭐", "info");
@@ -420,8 +438,8 @@
     }
     K.solved = false; K.marks = []; K.lastChoice = -1; K.lastWasCorrect = false; K.revealIdx = -1;
     applyPayload(r);
-    feedback("第 " + ((r.session ? r.session.pos : 0) + 1) + " 题来啦！" +
-      (needsBoard(r.problem) ? "点击棋盘上的交叉点作答。" : "在下面选择答案。"), "info");
+    feedback("第 " + ((r.session ? r.session.pos : 0) + 1) + " 题来啦！先看棋盘上方的题目，再" +
+      (canClickBoard(r.problem) ? "点击棋盘上的交叉点作答。" : "在下面选择答案。"), "info");
     drawBoard(); renderCur(); setBtns();
   }
 
@@ -446,10 +464,24 @@
   }
 
   // ------------------------------------------------------------ 对外
-  function show() {
+  function lessonDone(c, id) {
+    var ok = false;
+    ((c && c.levels) || []).forEach(function (lv) {
+      (lv.lessons || []).forEach(function (ls) { if (ls.id === id && ls.completed) ok = true; });
+    });
+    return ok;
+  }
+  async function show() {
     var note = $("tabNote");
-    if (note) note.textContent = "少儿训练：6 级 14 课 · 互动做题 · 星级进度自动保存";
-    if (!K.inited) { K.inited = true; loadCurriculum(); }
+    if (note) note.textContent = "少儿训练：6 级 14 课 · 互动做题 · 进度自动保存（下次打开继续）";
+    await loadCurriculum();
+    K.inited = true;
+    try {
+      var c = K.curriculum, last = c && c.last;
+      if (!K.lessonId && last && last.lessonId && !lessonDone(c, last.lessonId)) {
+        await startLesson(last.lessonId);
+      }
+    } catch (e) {}
     drawBoard();
   }
   function hide() {

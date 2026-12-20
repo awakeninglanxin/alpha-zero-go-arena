@@ -89,6 +89,10 @@ def _tactic_score(board, move):
         sc += 0.40
     if f.get("saves_atari"):
         sc += 0.28
+    if f.get("ladder_capture"):
+        sc += 0.35
+    elif f.get("ladder_escape"):
+        sc -= 0.10
     if f["atari_enemy"] >= 2:
         sc += 0.22
     if f["cut"] >= 2:
@@ -102,22 +106,83 @@ def _tactic_score(board, move):
     return max(0.0, min(1.0, sc))
 
 
-def pick_candidates(board, moves, k=3, tol=0.02):
+def opponent_model(moves, difficulty=None, blunder=None, handicap=None):
+    """按当前难度档的真实选点规则，估计对手选到每一点的分布 Q_opp(m)。
+
+    与 app.py::ai_move 完全同构：
+      * 正常：在访问数前 topk 里按 visits^(1/temperature) 采样（temperature=0 取第一）
+      * 放水：以概率 blunder 改走「靠后顺位」（深度随放水滑条加大）
+    返回 {move: 概率}；对手没选到的点概率为 0 → miss = 1 - Q_opp。
+    """
+    d = difficulty or {"level": 2, "name": "入门", "topk": 3, "temperature": 0.5}
+    topk = max(1, int(d.get("topk", 1) or 1))
+    temp = max(0.0, float(d.get("temperature", 0.0) or 0.0))
+    if blunder is None:
+        blunder = (1.0 - 1.0 / topk) * min(1.0, temp)
+    blunder = max(0.0, min(0.95, float(blunder)))
+    ranked = sorted([m for m in moves if isinstance(m.get("move"), int)],
+                    key=lambda m: (-int(m.get("visits", 0) or 0), int(m.get("order", 99)),
+                                   int(m["move"])))
+    total = len(ranked)
+    if not total:
+        return {}
+    pool = ranked[:max(1, min(topk, total))]
+    if temp <= 0 or len(pool) == 1:
+        qn = {pool[0]["move"]: 1.0}
+    else:
+        w = [float(max(1, int(m.get("visits", 0) or 0))) ** (1.0 / max(temp, 1e-6)) for m in pool]
+        sw = sum(w) or 1.0
+        qn = {m["move"]: ww / sw for m, ww in zip(pool, w)}
+    qb = {}
+    if blunder > 0 and total > 1:
+        span = min(14, max(1, total // 3))
+        try:
+            h = max(0.0, min(1.0, float(handicap) / 100.0)) if handicap is not None else 0.0
+        except Exception:
+            h = 0.0
+        depth = 1 + int(h * span)
+        idxs = []
+        for j in (0, 1, 2):
+            k = min(total - 1, depth + j)
+            if k not in idxs:
+                idxs.append(k)
+        for k in idxs:
+            mv = ranked[k]["move"]
+            qb[mv] = qb.get(mv, 0.0) + 1.0 / len(idxs)
+    out = {}
+    for m in ranked:
+        mv = m["move"]
+        out[mv] = (1.0 - blunder) * qn.get(mv, 0.0) + blunder * qb.get(mv, 0.0)
+    return out
+
+
+def pick_candidates(board, moves, k=3, tol=0.02, difficulty=None, blunder=None,
+                    handicap=None, weights=None):
     """从引擎返回的候选池挑 k 个：第 1 个是胜率首选，其余尽量选「出奇制胜」的奇兵。
 
-    奇兵定义：
+    奇兵定义（对手漏算模型 v2）：
       * 胜率与首选差距 ≤ tol（默认 2.0 个百分点，不够 k 个自动放宽容差）；
-      * 策略先验越低越「不显眼」（对数归一化到 0~1）；
-      * 带战术手段（提子/打吃/分断/补弱/连接）加分，自紧/填眼扣分；
+      * 冷门度：策略先验越低越「不显眼」（对数归一化到 0~1）；
+      * 手段分：提子/打吃/分断/补弱/连接/倒扑/解围/征子加分，自紧/填眼扣分；
+      * 漏算概率：miss = 1 − Q_opp(m)，Q_opp 用当前难度档的真实选点分布估计；
       * 开局期按几何对称去重，且避免多个候选挤在相邻 1 格内。
-    返回浅拷贝列表，每项多带 `pick`（best / surprise）与 `surprise` 分值。
+    返回浅拷贝列表，每项多带 `pick`（best / surprise）、`surprise`、`oppMiss`、`oppPick`。
     """
+    if isinstance(weights, dict):
+        w_cold = float(weights.get("cold", 0.40))
+        w_tac = float(weights.get("tactic", 0.35))
+        w_miss = float(weights.get("miss", 0.25))
+    elif isinstance(weights, (list, tuple)) and len(weights) == 3:
+        w_cold, w_tac, w_miss = [float(x) for x in weights]
+    else:
+        w_cold, w_tac, w_miss = 0.40, 0.35, 0.25
     n = board.n
     pool0 = [dict(m) for m in moves
              if isinstance(m.get("move"), int) and 0 <= m["move"] < board.pass_index
              and m.get("winrate") is not None]
     if not pool0:
         return []
+    opp_q = opponent_model(moves, difficulty, blunder, handicap)
     pool0.sort(key=lambda m: (-round(float(m["winrate"]), 6), int(m.get("order", 99))))
     best = pool0[0]
     best_wr = float(best["winrate"])
@@ -149,7 +214,11 @@ def pick_candidates(board, moves, k=3, tol=0.02):
     for m, pr in zip(pool, priors):
         obsc = (math.log(hi) - math.log(pr)) / span      # 1 = 最冷门先验
         tac = _tactic_score(board, m["move"])
-        m["_surprise"] = round(0.55 * obsc + 0.45 * tac, 4)
+        miss = 1.0 - float(opp_q.get(m["move"], 0.0))
+        miss = max(0.0, min(1.0, miss))
+        m["_surprise"] = round(w_cold * obsc + w_tac * tac + w_miss * miss, 4)
+        m["_miss"] = round(miss, 4)
+        m["_oppPick"] = round(float(opp_q.get(m["move"], 0.0)), 4)
         m["_tac"] = round(tac, 3)
 
     early = board.move_no <= max(4, n // 2)               # 布局/早盘：去对称、防扎堆
@@ -190,6 +259,8 @@ def pick_candidates(board, moves, k=3, tol=0.02):
         m = dict(m)
         m["pick"] = "best" if i == 0 else "surprise"
         m["surprise"] = m.pop("_surprise", 0.0)
+        m["oppMiss"] = m.pop("_miss", 0.0)
+        m["oppPick"] = m.pop("_oppPick", 0.0)
         m.pop("_tac", None)
         out.append(m)
     return out
@@ -199,9 +270,9 @@ def pick_candidates(board, moves, k=3, tol=0.02):
 class BuiltinEngine:
     """完整 AlphaZero 算法实现：PUCT MCTS + 策略/价值网（冷启动用启发式先验）"""
 
-    def __init__(self, net):
+    def __init__(self, net, mcts_kwargs=None):
         self.net = net
-        self.mcts = MCTS(net)
+        self.mcts = MCTS(net, **(mcts_kwargs or {}))
 
     def label(self):
         d = self.net.describe()
@@ -381,6 +452,22 @@ class Mentor:
             r.append({"kind": "sacrifice",
                       "text": "倒扑/弃子妙手：这手故意自紧到 1 口气送吃；对方若来提，"
                               "提子那一块反而只剩 1 口气，可以立刻提回来——先送后吃。"})
+        if f.get("ladder_capture"):
+            r.append({"kind": "ladder",
+                      "text": f"征子/接不归（已实算）：这手打吃后对方无路可逃，"
+                              f"沿叫吃链约 {f.get('ladder_length', 0)} 手即可提掉整块{opp}棋。"})
+        elif f.get("ladder_escape"):
+            r.append({"kind": "warn",
+                      "text": "打吃会被对方逃出（征子不利）：对方逃后气数 ≥3 或接上外围友子，"
+                              "打吃不成立、别当它能提。"})
+        try:
+            if getattr(b, "ko", -1) >= 0:
+                kt = features.ko_threat_count(b)
+                r.append({"kind": "ko",
+                          "text": f"当前处于打劫：{me}方共有 {kt.get('mine', 0)} 个叫吃劫材、"
+                                  f"{opp}方有 {kt.get('opp', 0)} 个；劫材多的一方可以把劫打赢。"})
+        except Exception:
+            pass
         if cand.get("gain"):
             r.append({"kind": "gain",
                       "text": f"把这一手的战术收益折算成目数约 {cand['gain']:+.2f} 目"
@@ -412,6 +499,8 @@ class Mentor:
             t.append(f"提{f['captures']}子")
         if f.get("snapback"):
             t.append("倒扑")
+        if f.get("ladder_capture"):
+            t.append("征子")
         if f["atari_enemy"]:
             t.append("双吃" if f["atari_enemy"] >= 2 else "打吃")
         if f.get("saves_atari"):
@@ -429,7 +518,8 @@ class Mentor:
         return t
 
     # ------------------------------------------------------------ 主入口
-    def analyze(self, visits=200, top_k=3, pv_len=3, difficulty=None, blunder=None):
+    def analyze(self, visits=200, top_k=3, pv_len=3, difficulty=None, blunder=None,
+                handicap=None, weights=None):
         b = self.board
         raw = self.engine.analyze(b, visits=visits, pv_len=pv_len)
         root_wr = raw["root"]["winrate"]
@@ -448,8 +538,26 @@ class Mentor:
                          "visits": m["visits"], "prior": round(m["prior"], 4),
                          "scoreLead": m.get("scoreLead", 0)})
 
-        # 候选挑选：默认 3 个 = 1 个胜率首选 + 其余「出奇制胜」奇兵
-        picked = pick_candidates(b, allmoves, k=max(1, int(top_k)))
+        # 对手模型（当前难度档真实选点规则）：给出每点被对手选中的概率，用于「漏算概率」
+        od = difficulty or {"level": 2, "name": "入门", "topk": 3, "temperature": 0.5}
+        o_topk = max(1, int(od.get("topk", 1) or 1))
+        o_temp = max(0.0, float(od.get("temperature", 0.0) or 0.0))
+        o_blunder = blunder
+        if o_blunder is None:
+            o_blunder = (1.0 - 1.0 / o_topk) * min(1.0, o_temp)
+        o_blunder = max(0.0, min(0.95, float(o_blunder)))
+        opponent_model_out = {
+            "level": od.get("level"), "name": od.get("name", ""),
+            "topk": o_topk, "temperature": o_temp, "blunder": round(o_blunder, 4),
+            "handicap": handicap,
+            "rule": "正常：访问数前 topk 内按 visits^(1/温度) 采样；"
+                    "放水：以有效失误率改走靠后顺位（与 AI 选点同一规则）。"
+                    "miss = 1 − 对手选到此点的概率。",
+        }
+
+        # 候选挑选：默认 3 个 = 1 个胜率首选 + 其余「出奇制胜」奇兵（含对手漏算概率）
+        picked = pick_candidates(b, allmoves, k=max(1, int(top_k)), difficulty=od,
+                                 blunder=blunder, handicap=handicap, weights=weights)
         prior_sorted = sorted(allmoves, key=lambda m: -float(m.get("prior", 0.0) or 0.0))
         cands = []
         for c in picked:
@@ -471,13 +579,16 @@ class Mentor:
                 p_rank = 1 + sum(1 for m in prior_sorted
                                  if float(m.get("prior", 0.0) or 0.0) > float(c.get("prior", 0.0) or 0.0))
                 if "奇兵" not in cc["tags"][:-1]:
+                    opp_miss = max(0.0, min(1.0, float(c.get("oppMiss", 0.0))))
                     cc["reasons"].insert(0, {
                         "kind": "surprise",
                         "text": (f"出奇制胜：这手在引擎策略先验里只有 {float(c.get('prior', 0.0)) * 100:.1f}%"
                                  f"（冷门度第 {p_rank}/{len(allmoves)}），搜索引擎判断「若下此子」胜率 "
                                  f"{cc['winrate'] * 100:.1f}%，只比首选 {picked[0]['gtp']} 低 "
                                  f"{max(0.0, (float(picked[0]['winrate']) - cc['winrate'])) * 100:.1f} 个百分点。"
-                                 "属于对手容易漏算的冷着/巧手，不是随手乱下。"),
+                                 f"按当前{opponent_model_out['name']}档对手模型（Top-{o_topk}、温度 {o_temp:g}、"
+                                 f"有效失误率 {o_blunder * 100:.1f}%），对手有 {opp_miss * 100:.0f}% 概率"
+                                 "不会选/应到这里，属于对手容易漏算的冷着/巧手，不是随手乱下。"),
                     })
             steps = []
             for k, idx in enumerate(pv_idx):
@@ -550,6 +661,7 @@ class Mentor:
             "pvLen": pv_len,
             "opponentWinrate": 1.0 - root_wr,
             "vsAi": _vs_ai_estimate(root_wr, difficulty, blunder),
+            "opponentModel": opponent_model_out,
             "puctInfo": raw.get("puctInfo"),   # 仅内置 AlphaZero 引擎带 PUCT 分解
             "komiNote": (
                 f"黑先贴 {b.komi} 目，开局黑方胜率通常只有 43~48%：低于 50% 不是坏棋，"

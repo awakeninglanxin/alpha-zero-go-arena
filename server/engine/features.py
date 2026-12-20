@@ -65,6 +65,150 @@ def phase_of(board):
     return "官子"
 
 
+def ladder(board, move, max_steps=None):
+    """征子 / 接不归判断（不改原盘）。
+
+    落子 move 后若有对方棋块只剩 1 气：模拟「对方逃唯一气 → 我方继续叫吃」，
+    最多 max_steps 手。返回 dict:
+      is_ladder / can_capture / escapes / length / path
+    * 逃出后 ≥3 气（或接上外围友子）→ escapes=True（征不掉）
+    * 接不归：逃出后仍只有 1 气 → 直接判 can_capture
+    * 己方叫吃方向有多个时，贪心选第一个能继续叫吃的点（确定性）
+    """
+    res = {"is_ladder": False, "can_capture": False, "escapes": False,
+           "length": 0, "path": []}
+    n = board.n
+    if not (0 <= move < board.pass_index) or not board.is_legal(move):
+        return res
+    attacker = board.to_play
+    defender = 3 - attacker
+    if max_steps is None:
+        max_steps = 4 * n + 4
+    b = board.clone()
+    try:
+        b.play(move)
+    except Exception:
+        return res
+    path = [move]
+    target_rep = -1
+    for nb in b._neighbors(move):
+        if b.stones[nb] == defender:
+            _grp, libs = b._group(nb)
+            if len(libs) == 1:
+                target_rep = nb
+                break
+    if target_rep < 0:
+        return res
+    res["is_ladder"] = True
+    rep = target_rep
+    plies = 1
+    while plies < max_steps:
+        if b.stones[rep] != defender:
+            res["can_capture"] = True
+            break
+        _grp, libs = b._group(rep)
+        if len(libs) != 1:
+            res["escapes"] = True
+            break
+        esc = next(iter(libs))
+        if not b.is_legal(esc):
+            res["can_capture"] = True
+            break
+        try:
+            b.play(esc)
+        except Exception:
+            res["can_capture"] = True
+            break
+        plies += 1
+        path.append(esc)
+        rep = esc
+        _grp2, libs2 = b._group(rep)
+        if len(libs2) >= 3:
+            res["escapes"] = True
+            break
+        if len(libs2) <= 1:
+            # 接不归：逃出后仍只有 1 气（或已被提）
+            if not libs2:
+                res["can_capture"] = True
+                break
+            only = next(iter(libs2))
+            if b.is_legal(only):
+                try:
+                    b.play(only)
+                    plies += 1
+                    path.append(only)
+                    res["can_capture"] = True
+                except Exception:
+                    res["escapes"] = True
+            else:
+                res["escapes"] = True
+            break
+        # 我方继续叫吃：在对方气里选一手，落子后对方仅剩 1 气 / 直接提掉
+        atari_move = -1
+        for cand in sorted(libs2):
+            if not b.is_legal(cand):
+                continue
+            b2 = b.clone()
+            try:
+                b2.play(cand)
+            except Exception:
+                continue
+            if b2.stones[rep] != defender:
+                atari_move = cand
+                break
+            _gg, l3 = b2._group(rep)
+            if len(l3) == 1 and b2.stones[cand] == attacker:
+                atari_move = cand
+                break
+        if atari_move < 0:
+            res["escapes"] = True
+            break
+        try:
+            b.play(atari_move)
+        except Exception:
+            res["escapes"] = True
+            break
+        plies += 1
+        path.append(atari_move)
+        if b.stones[rep] != defender:
+            res["can_capture"] = True
+            break
+    else:
+        res["escapes"] = True
+    res["length"] = plies
+    res["path"] = path
+    if res["can_capture"]:
+        res["escapes"] = False
+    return res
+
+
+def ko_threat_count(board):
+    """轻量劫材 / 叫吃机会计数：双方「可立即提掉的对方块」数量。
+
+    返回 {"mine": 当前行棋方, "opp": 对手}；仅统计只有 1 气且该气不是劫禁点的块。
+    用于导师在劫争局面给出「劫材有利/不利」的实测依据。
+    """
+    st = board.stones
+    n2 = len(st)
+    out = {}
+    for who in (board.to_play, 3 - board.to_play):
+        cnt = 0
+        vis = bytearray(n2)
+        enemy = 3 - who
+        for i in range(n2):
+            if st[i] != enemy or vis[i]:
+                continue
+            grp, libs = board._group(i)
+            for j in grp:
+                vis[j] = 1
+            if len(libs) == 1:
+                m = next(iter(libs))
+                if m != board.ko and st[m] == EMPTY:
+                    cnt += 1
+        out["mine" if who == board.to_play else "opp"] = cnt
+    return out
+
+
 def move_features(board, move):
     """落子前后的真实战术特征。所有字段都由棋盘计算，供中文理由直接引用。"""
     n = board.n
@@ -130,6 +274,20 @@ def move_features(board, move):
         except Exception:
             snapback = False
 
+    # 征子 / 接不归：落子后对方某块只剩 1 气（且没有直接提子）→ 逃/追模拟
+    ladder_flag = ladder_cap = ladder_esc = False
+    ladder_len = 0
+    if atari_enemy and not caps:
+        try:
+            ld = ladder(board, move)
+            ladder_flag = bool(ld["is_ladder"])
+            ladder_cap = bool(ld["can_capture"])
+            ladder_esc = bool(ld["escapes"])
+            ladder_len = int(ld["length"])
+        except Exception:
+            ladder_flag = ladder_cap = ladder_esc = False
+            ladder_len = 0
+
     # 是否填自己的眼（周围全是己子、且该点是己方块的唯一气）
     eye_fill = False
     if st[move] == EMPTY and len(my_adj) == len(_neighbors(board, move)):
@@ -148,6 +306,10 @@ def move_features(board, move):
         "weak_self_saved": weak_self,
         "saves_atari": saves_atari,
         "snapback": snapback,
+        "ladder": ladder_flag,
+        "ladder_capture": ladder_cap,
+        "ladder_escape": ladder_esc,
+        "ladder_length": ladder_len,
         "eye_fill": eye_fill,
         "edge": min(x, n - 1 - x, y, n - 1 - y),
         "positional": positional(board, x, y),
@@ -185,6 +347,10 @@ def policy_logits(board, temperature=1.0):
         s += 4.5 * min(f.get("saves_atari", 0), 2)      # 解围：救回被叫吃的己方块
         if f.get("snapback"):
             s += 18.0                                    # 倒扑/送吃手筋（抵消自紧扣分后仍为正）
+        if f.get("ladder_capture"):
+            s += 14.0                                    # 征子/接不归可吃：接近提子级
+        elif f.get("ladder_escape"):
+            s -= 6.0                                     # 征子不利：打吃会被逃出，别当真
         s += 2.0 * f["enemy_adjacent"] * 0.35           # 接触战
         if f["self_atari"] and not f.get("snapback"):
             s -= 14.0
@@ -202,7 +368,13 @@ def policy_logits(board, temperature=1.0):
         logits[m] = s / max(temperature, 0.05)
 
     # pass：布局/中盘几乎不选，官子且无明显好点时给一点
-    logits[n * n] = (max(logits[:n * n]) - 6.0) if phase != "官子" else (max(logits[:n * n]) - 3.0)
+    # 注意：棋盘下满时所有空点都是 -1e9，此时 pass 是唯一合法着点，必须给有限值，
+    # 否则 heuristic_policy 的 max() 会因「没有一个有限 logit」而抛 ValueError。
+    best_empty = max(logits[:n * n])
+    if best_empty <= -1e8:
+        logits[n * n] = 0.0
+    else:
+        logits[n * n] = (best_empty - 6.0) if phase != "官子" else (best_empty - 3.0)
 
     return logits
 
@@ -220,11 +392,11 @@ def heuristic_policy(board, temperature=1.0):
 
 
 # ---------------------------------------------------------------- 强制手延伸（quiescence）
-def forcing_moves(board, limit=5):
-    """只生成「强制手」：提对方叫吃的棋 / 救自己被叫吃的棋。
+def forcing_moves(board, limit=5, include_ladder=True):
+    """只生成「强制手」：提对方叫吃的棋 / 救自己被叫吃的棋 / 征子叫吃。
 
-    这两类手是叶节点评估误差最大的地方（低访问时容易漏吃、送吃）。
-    只扫全盘一次，不枚举所有合法点，成本很低。返回按重要性排序的去重着点列表。
+    这些手是叶节点评估误差最大的地方（低访问时容易漏吃、送吃）。
+    不枚举所有合法点，只扫全盘块一次，成本很低。返回按重要性排序的去重着点列表。
     """
     me, opp = board.to_play, 3 - board.to_play
     st = board.stones
@@ -247,6 +419,30 @@ def forcing_moves(board, limit=5):
             seen.add(m)
             w = len(grp) * (2.0 if is_cap else 1.5) + (0.5 if is_cap else 0.0)
             cand.append((w, m))
+    # 征子/接不归：对方有 2 气的块，在其气上落子若能把对方打成 1 气且征得掉 → 强制手
+    if include_ladder:
+        visited = bytearray(n2)
+        tried = set()
+        for i in range(n2):
+            if st[i] != opp or visited[i]:
+                continue
+            grp, libs = board._group(i)
+            for j in grp:
+                visited[j] = 1
+            if len(libs) != 2:
+                continue
+            for m in sorted(libs):
+                if m in tried or m in seen or m == board.ko or not board.is_legal(m):
+                    continue
+                tried.add(m)
+                try:
+                    ld = ladder(board, m)
+                except Exception:
+                    continue
+                if ld.get("can_capture"):
+                    seen.add(m)
+                    w = len(grp) * 1.6 + 0.2 * min(int(ld.get("length", 0)), 12)
+                    cand.append((w, m))
     cand.sort(key=lambda x: (-x[0], x[1]))
     return [m for _, m in cand[:max(1, int(limit))]]
 
@@ -255,7 +451,9 @@ def quiesce(board, v_black=0.0, plies=1, limit=5):
     """强制手延伸：叶节点若存在叫吃/提子，临时展开 1~2 层「强制手」再估值。
 
     口径与 Net.predict 的 value 一致：黑视角 ∈[-1,1]。
-    没有强制手时原样返回 v_black（安静局面零开销）。
+    * 没有强制手时原样返回 v_black（安静局面零开销）
+    * 落子形成劫（提 1 子可回提）→ 不当净提子，价值向当前值收缩一半
+    * 征子/接不归：沿 ladder 给出的追吃路径走到底再估值
     """
     plies = int(plies)
     if plies <= 0 or board.is_over():
@@ -268,14 +466,41 @@ def quiesce(board, v_black=0.0, plies=1, limit=5):
     for m in moves:
         b2 = board.clone()
         try:
-            b2.play(m)
+            caps_n = b2.play(m)
         except Exception:
             continue
-        if b2.is_over():
+        ko_created = (b2.ko >= 0)
+        # 征子：若能一路追吃到底，直接走到提子后的局面再估值
+        ladder_v = None
+        if not caps_n:
+            try:
+                ld = ladder(board, m)
+                if ld.get("can_capture") and len(ld.get("path", [])) > 1:
+                    b3 = board.clone()
+                    ok3 = True
+                    for mv in ld["path"]:
+                        try:
+                            b3.play(mv)
+                        except Exception:
+                            ok3 = False
+                            break
+                    if ok3:
+                        if b3.is_over():
+                            ladder_v = b3.result_black()
+                        else:
+                            ladder_v, _, _ = evaluate(b3)
+            except Exception:
+                ladder_v = None
+        if ladder_v is not None:
+            v_child = ladder_v
+        elif b2.is_over():
             v_child = b2.result_black()
         else:
             v0, _, _ = evaluate(b2)
             v_child = quiesce(b2, v0, plies - 1, limit) if plies > 1 else v0
+        if ko_created:
+            # 劫：提子可被回提，不当净提子 → 向当前值收缩一半
+            v_child = 0.5 * v_child + 0.5 * v_black
         s = v_child if me == BLACK else -v_child
         if best_for_me is None or s > best_for_me:
             best_for_me, best_v = s, v_child

@@ -18,6 +18,8 @@ from engine import (GoBoard, BLACK, WHITE, EMPTY, IllegalMove, Net, MCTS,
 import kids_gen
 import kids_curriculum as KC
 import kids as KIDS_MOD
+import pro_curriculum as PC
+import pro_trainer as PRO_MOD
 
 PASS = []
 
@@ -288,6 +290,16 @@ def _kids_solve(tr):
     raise AssertionError("未知题型 " + kind)
 
 
+def _groups_of(board, color):
+    seen, out = set(), []
+    for i, v in enumerate(board.stones):
+        if v == color and i not in seen:
+            grp, libs = board._group(i)
+            seen |= set(grp)
+            out.append((grp, libs))
+    return out
+
+
 def _kids_wrong_move(prob):
     """找一个合法但不是正解的着点（生成题）"""
     b = prob["board"]
@@ -527,6 +539,158 @@ def test_kids():
         ok("reset 清空进度", rr.get("ok") and rr["profile"]["stars"] == 0 and rr["passed"] == 0)
 
 
+
+
+# ---------------------------------------------------------------- 6B. 专业训练指导教程
+def _pro_solve(tr):
+    cur = tr.session["current"]
+    kind = cur["kind"]
+    if kind == "curated":
+        return tr.answer({"move": cur["lines"][cur["active"][0]][cur["step"]]})
+    if kind == "quiz":
+        idx = next(i for i, o in enumerate(cur["shuffled"]) if o["ok"])
+        return tr.answer({"choice": idx})
+    if kind == "action":
+        return tr.answer({})
+    raise AssertionError("未知题型 " + kind)
+
+
+def test_pro():
+    print("\n== 6B. 专业训练指导教程（课程 / 配图 / 自动通关 / 续做 / 持久化）==")
+    # 6B.1 固定题：线路逐步合法；征子/倒扑/接不归末手提净；做活不被提；双叫吃成立
+    badp = []
+    for pid, pz in PC.PUZZLES.items():
+        b0 = PC.parse_diagram(pz["diagram"])
+        if len(b0.stones) != 81:
+            badp.append((pid, "diagram 尺寸"))
+        for ln in pz["lines"]:
+            b = b0.clone()
+            kid = pz.get("kidColor", "B")
+            b.to_play = BLACK if kid == "B" else WHITE
+            w0 = b.stones.count(WHITE)
+            for mv in ln:
+                idx = b.gtp_to_idx(mv)
+                if not (0 <= idx < b.pass_index) or b.stones[idx] != EMPTY or not b.is_legal(idx):
+                    badp.append((pid, "非法着点", mv, ln))
+                    break
+                b.play(idx)
+            w1 = b.stones.count(WHITE)
+            if pz["type"] in ("ladder", "snapback", "connect_die") and w1 != 0:
+                badp.append((pid, "末手未提净", w0, w1))
+            if pz["type"] in ("life", "life_live") and w1 < w0:
+                badp.append((pid, "做活把自己走死", w0, w1))
+            if pz["type"] == "double_atari":
+                groups = [grp for grp, libs in _groups_of(b, WHITE) if len(libs) == 1]
+                if len(groups) < 2:
+                    badp.append((pid, "双叫吃未成立", len(groups)))
+    ok("专业固定题 7 道：线路合法 + 征子/倒扑/接不归提净 + 死活/双叫吃成立", not badp, f"问题 {badp[:3]}")
+
+    # 6B.2 概念题：答案索引合法；配图能解析成 9 路盘面
+    badq = []
+    ndiag = 0
+    for qid, q in PC.QUIZZES.items():
+        if not (0 <= int(q["answer"]) < len(q["options"])):
+            badq.append((qid, "answer 越界"))
+        if "diagram" in q:
+            ndiag += 1
+            bb = PC.parse_diagram(q["diagram"])
+            if len(bb.stones) != 81:
+                badq.append((qid, "配图尺寸"))
+            for mk in q.get("marks", []):
+                if not (0 <= mk["x"] < 9 and 0 <= mk["y"] < 9):
+                    badq.append((qid, "mark 越界"))
+    ok("专业概念题 21 题：答案合法 / 6 题配图可解析 / 选项稳定打乱", not badq and ndiag >= 6,
+       f"配图 {ndiag}/21 问题 {badq[:3]}")
+
+    # 6B.3 全课程自动通关：13 讲 30 题全对 → 90★ / 业余 3 段 / 成就全解锁
+    with tempfile.TemporaryDirectory() as td:
+        dpath = os.path.join(td, "pro_progress.json")
+        tr = PRO_MOD.ProTrainer(data_path=dpath)
+        total, badr = 0, []
+        for lv in PC.LEVELS:
+            for ls in lv["lessons"]:
+                r = tr.start_lesson(ls["id"])
+                if not r.get("ok"):
+                    badr.append((ls["id"], "start")); continue
+                guard = 0
+                while guard < 20:
+                    guard += 1
+                    r = _pro_solve(tr)
+                    g2 = 0
+                    while r.get("ok") and r.get("correct") and not r.get("solved") and g2 < 8:
+                        g2 += 1
+                        r = _pro_solve(tr)
+                    if not (r.get("ok") and r.get("solved")):
+                        badr.append((ls["id"], "solve", r.get("error"), r.get("feedback"))); break
+                    if r.get("starsEarned") != 3:
+                        badr.append((ls["id"], "stars", r.get("starsEarned")))
+                    total += 1
+                    nx = tr.next_item()
+                    if nx.get("finished"):
+                        break
+                if not tr.progress["lessons"].get(ls["id"], {}).get("completed"):
+                    badr.append((ls["id"], "not completed"))
+        cur = tr.curriculum()
+        pf = cur["profile"]
+        ok("专业全通关：13 讲 30 题全对", total == 30 and cur["passed"] == 30 and cur["totalItems"] == 30 and not badr,
+           f"total={total} passed={cur['passed']}/{cur['totalItems']} bad={badr[:3]}")
+        ok("满分 90★ → 业余 3 段；13/13 讲完成；6 项成就全解锁；meta 总纲齐全",
+           pf["stars"] == 90 and pf["title"] == "业余 3 段" and pf["doneLessons"] == 13
+           and all(lv["done"] for lv in cur["levels"]) and all(a["got"] for a in cur["achievements"])
+           and len(cur["meta"].get("roadmap", [])) == 5 and len(cur["meta"].get("weekly", [])) >= 3,
+           f"stars={pf['stars']} title={pf['title']} done={pf['doneLessons']}/13")
+        ok("专业进度已落盘（pro_progress.json 可重载）",
+           os.path.isfile(dpath) and PRO_MOD.ProTrainer(data_path=dpath).curriculum()["passed"] == 30)
+
+        # 6B.4 自动续做 + 复习不重复计星（解决「下次重置」）
+        tr = PRO_MOD.ProTrainer(data_path=os.path.join(td, "resume.json"))
+        tr.start_lesson("p2-2")                      # 第 1 题 双叫吃（一手），第 2 题概念
+        r1 = _pro_solve(tr)
+        ok("续做：p2-2 第 1 题答对后落盘 last / 已做 1 题", r1.get("solved") and tr.progress["last"]["lessonId"] == "p2-2",
+           f"last={tr.progress['last']}")
+        tr2 = PRO_MOD.ProTrainer(data_path=os.path.join(td, "resume.json"))
+        r = tr2.start_lesson("p2-2")
+        ok("重新打开（模拟刷新/重启）→ 从第 2 题继续，不重做已过的题",
+           r.get("ok") and r["session"]["pos"] == 1 and r["session"]["solved"] == 1
+           and r["problem"]["type"] == "quiz" and r["problem"]["id"] == "q-cut",
+           f"pos={r.get('session', {}).get('pos')} solved={r.get('session', {}).get('solved')} prob={r.get('problem', {}).get('id')}")
+        r2 = _pro_solve(tr2)
+        tr2.next_item()
+        stars1 = tr2.curriculum()["profile"]["stars"]
+        rv = tr2.start_lesson("p2-2")
+        ok("整讲完成后再进入 → 复习模式（不清空进度）", rv.get("ok") and rv["session"]["review"] is True
+           and rv["lesson"]["solved"] == 2 and rv["lesson"]["completed"] is True,
+           f"review={rv.get('session', {}).get('review')} solved={rv.get('lesson', {}).get('solved')}")
+        _pro_solve(tr2)
+        cur2 = tr2.curriculum()
+        ok("复习重做不重复加星 / 不重复计题", cur2["profile"]["stars"] == stars1 and cur2["passed"] == 2,
+           f"stars {stars1}->{cur2['profile']['stars']} passed={cur2['passed']}")
+
+        # 6B.5 少儿：带配图的选项题（_public 返回盘面）；选项图不会被当成落子题
+        ktr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "kids_q.json"))
+        ktr.start_lesson("l1-4")                     # 第 1 题：禁入点（带配图）
+        pub = ktr._public(ktr.session["current"])
+        ok("少儿选项题配图：q-suicide 返回 9 路盘面 + 标记点（不再是一道没图的题）",
+           pub["type"] == "quiz" and pub["size"] == 9 and len(pub["stones"]) == 81
+           and any(m.get("kind") == "ring" for m in pub.get("marks", [])),
+           f"size={pub.get('size')} stones={len(pub.get('stones') or [])} marks={pub.get('marks')}")
+        ktr2 = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "kids_resume.json"))
+        ktr2.start_lesson("l1-4")
+        a = _kids_solve(ktr2)                        # 做对第 1 题（选择题）
+        ktr3 = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "kids_resume.json"))
+        rr = ktr3.start_lesson("l1-4")
+        ok("少儿续做：做过第 1 题后重开 → 直接到第 2 题",
+           a.get("solved") and rr["session"]["pos"] == 1 and rr["session"]["solved"] == 1
+           and rr["problem"]["id"] == "q-ko",
+           f"pos={rr['session']['pos']} prob={rr['problem']['id']}")
+        _kids_solve(ktr3); ktr3.next_item()
+        s_before = ktr3.curriculum()["profile"]["stars"]
+        ktr3.start_lesson("l1-4")
+        _kids_solve(ktr3)
+        s_after = ktr3.curriculum()["profile"]["stars"]
+        ok("少儿复习重做不重复加星", s_after == s_before, f"stars {s_before}->{s_after}")
+
+
 # ---------------------------------------------------------------- 7. 让子棋
 def test_handicap():
     print("\n== 7. 让子棋（标准摆法 / 快照 / KataGo initialStones）==")
@@ -610,6 +774,147 @@ def test_schedule_and_gpu():
     k.close()
 
 
+def test_search_and_tactics_v2():
+    print("\n== 9. 搜索升级（批处理/虚拟损失/树复用）· quiesce v2（征子/劫）· 对手漏算模型 ==")
+    net = Net(n=9)
+    b = GoBoard(9, 6.5)
+    b.play(b.gtp_to_idx("E5"))
+    b.play(b.gtp_to_idx("C3"))
+
+    # 9.1 predict_batch 与逐张一致
+    b2 = b.clone()
+    b2.play(b2.gtp_to_idx("G7"))
+    one = net.predict(b)
+    bt = net.predict_batch([b, b2])
+    pe = max(abs(x - y) for x, y in zip(one[0], bt[0][0]))
+    ve = abs(one[1] - bt[0][1])
+    ok("predict_batch 与逐张 predict 一致（误差 < 1e-9）",
+       pe < 1e-9 and ve < 1e-9 and max(abs(x - y) for x, y in zip(net.predict(b2)[0], bt[1][0])) < 1e-9,
+       f"p_err={pe:.2e} v_err={ve:.2e}")
+
+    # 9.2 批处理搜索：访问数守恒 / 合法子节点 / Q 与 W/N 一致（虚拟损失已完整还原）
+    m4 = MCTS(net, batch_size=4, reuse_tree=False)
+    r4 = m4.search(b.clone(), visits=24)
+    legal = set(b.legal_moves())
+    q_ok = True
+    stack = [r4]
+    while stack:
+        nd = stack.pop()
+        if nd.N > 0 and abs(nd.Q - nd.W / nd.N) > 1e-9:
+            q_ok = False
+        stack.extend(nd.children.values())
+    ok("批处理 MCTS：root.N = visits，子节点全为合法点，虚拟损失可逆（Q == W/N）",
+       r4.N == 24 and all(m in legal for m in r4.children)
+       and sum(ch.N for ch in r4.children.values()) == r4.N - 1 and q_ok,
+       f"N={r4.N} sumChildN={sum(ch.N for ch in r4.children.values())} "
+       f"legal_children={len(r4.children)} q_ok={q_ok}")
+
+    # 9.3 树复用：同一局面二次分析复用同一根节点；落子后子节点成为新根并补足访问数
+    m = MCTS(net, reuse_tree=True)
+    r1 = m.search(b.clone(), visits=20)
+    r2 = m.search(b.clone(), visits=20)
+    ok("树复用：同一局面二次分析命中同一根节点（N 不重复累加）", r2 is r1 and r2.N == 20)
+    top = max(r1.children.values(), key=lambda c: c.N)
+    top_n = top.N
+    bb = b.clone()
+    bb.play(top.move)
+    r3 = m.search(bb, visits=30)
+    ok("树复用：落子后子节点成为新根，N 单调增长到目标预算",
+       top_n > 0 and r3 is top and r3.parent is None and r3.N == max(30, top_n) and r3.N >= top_n,
+       f"childN_before={top_n} rootN_after={r3.N}")
+
+    # 9.4 征子（可征 / 引征逃出）
+    def mk(stones, to_play):
+        bb0 = GoBoard(9, 6.5)
+        for g, c in stones:
+            bb0.stones[bb0.gtp_to_idx(g)] = c
+        bb0.to_play = to_play
+        return bb0
+
+    bw = mk([("C8", WHITE), ("B8", BLACK), ("C7", BLACK)], BLACK)
+    ld = features.ladder(bw, bw.gtp_to_idx("D8"))
+    ok("征子：黑 D8 打吃白 C8 可一路征掉（can_capture，按路径提子）",
+       ld["is_ladder"] and ld["can_capture"] and not ld["escapes"] and ld["length"] >= 3,
+       str({k: ld[k] for k in ("is_ladder", "can_capture", "escapes", "length")}))
+    fe = features.move_features(bw, bw.gtp_to_idx("D8"))
+    ok("move_features 带征子字段（ladder / ladder_capture / ladder_escape）",
+       fe["ladder"] and fe["ladder_capture"] and not fe["ladder_escape"],
+       str({k: fe[k] for k in ("ladder", "ladder_capture", "ladder_escape", "ladder_length")}))
+    bbk = mk([("C8", WHITE), ("B8", BLACK), ("C7", BLACK), ("E9", WHITE)], BLACK)
+    ld2 = features.ladder(bbk, bbk.gtp_to_idx("D8"))
+    ok("征子：白 E9 引征接应 → 征不掉（escapes=True）",
+       ld2["is_ladder"] and ld2["escapes"] and not ld2["can_capture"])
+    ok("征子局面的强制手包含 D8（ladder move）",
+       bw.gtp_to_idx("D8") in features.forcing_moves(bw, limit=5),
+       str([bw.idx_to_gtp(m) for m in features.forcing_moves(bw, limit=5)]))
+
+    # 9.5 劫：提 1 子形成劫 / 劫材计数 / quiesce 遇劫不当净提子
+    bk = GoBoard(9, 6.5)
+    for g, c in (("A2", WHITE), ("B1", WHITE), ("B3", WHITE), ("C2", WHITE),
+                 ("C1", BLACK), ("C3", BLACK), ("D2", BLACK)):
+        bk.stones[bk.gtp_to_idx(g)] = c
+    bk.to_play = BLACK
+    kt = features.ko_threat_count(bk)
+    ok("劫材计数：黑可提白 C2（mine>=1），返回 mine/opp 两键",
+       kt.get("mine", 0) >= 1 and kt.get("opp", 0) >= 0 and set(kt) == {"mine", "opp"}, str(kt))
+    vq = features.quiesce(bk, 0.0, plies=1)
+    ok("quiesce v2 遇劫只做半置信收缩（结果有限且不越过 ±1）", isinstance(vq, float) and -1.0 <= vq <= 1.0)
+    bkc = bk.clone()
+    cap = bkc.play(bkc.gtp_to_idx("B2"))
+    ok("提 1 子形成简单劫（board.ko = C2）",
+       cap == 1 and bkc.ko == bk.gtp_to_idx("C2") and bkc.to_play == WHITE)
+
+    # 9.6 对手漏算模型（Q_opp / miss）
+    from engine.mentor import opponent_model, pick_candidates
+    b0 = GoBoard(9, 6.5)
+    mv = [{"move": b0.gtp_to_idx("E5"), "gtp": "E5", "winrate": 0.550, "prior": 0.40, "visits": 100, "order": 0, "pv": []},
+          {"move": b0.gtp_to_idx("D5"), "gtp": "D5", "winrate": 0.548, "prior": 0.002, "visits": 40, "order": 1, "pv": []},
+          {"move": b0.gtp_to_idx("C3"), "gtp": "C3", "winrate": 0.548, "prior": 0.002, "visits": 3, "order": 2, "pv": []},
+          {"move": b0.gtp_to_idx("F6"), "gtp": "F6", "winrate": 0.547, "prior": 0.002, "visits": 1, "order": 3, "pv": []},
+          {"move": b0.gtp_to_idx("A1"), "gtp": "A1", "winrate": 0.400, "prior": 0.001, "visits": 0, "order": 9, "pv": []}]
+    df = {"level": 2, "name": "入门", "topk": 3, "temperature": 0.5}
+    q = opponent_model(mv, df, blunder=0.0)
+    ok("对手模型：Top-k 内按访问数^（1/温度）采样，Top-k 外概率为 0",
+       q[mv[0]["move"]] > q[mv[1]["move"]] > q[mv[2]["move"]] > 0 and q[mv[3]["move"]] == 0.0)
+    q2 = opponent_model(mv, df, blunder=1.0, handicap=0)
+    b2_eff = 0.95                       # 有效失误率上限 0.95（与 AI 一致）
+    ok("对手模型：放水 100% 时改走靠后顺位（Top-1 近乎为 0，后 3 位均分 + 少量正常权重）",
+       q2[mv[0]["move"]] < 0.05
+       and abs(q2[mv[1]["move"]] - (b2_eff / 3 + (1 - b2_eff) * q[mv[1]["move"]])) < 1e-9
+       and abs(q2[mv[3]["move"]] - (b2_eff / 3)) < 1e-9,
+       str({k: round(v, 4) for k, v in q2.items()}))
+    pk = pick_candidates(b0, mv, k=3, difficulty=df, blunder=0.0)
+    ok("奇兵带 oppMiss ∈[0,1]，漏算概率参与排序（门槛内冷门点优先于对手常选点）",
+       len(pk) == 3 and all("oppMiss" in m and 0.0 <= m["oppMiss"] <= 1.0 for m in pk)
+       and all(m["pick"] == "surprise" and m["oppMiss"] >= 0.9 for m in pk[1:]),
+       str([(m["gtp"], m.get("pick"), m.get("oppMiss"), m.get("surprise")) for m in pk]))
+    bb0 = GoBoard(9, 6.5)
+    out = Mentor(bb0, BuiltinEngine(Net(n=9))).analyze(
+        visits=30, top_k=3, difficulty=df, blunder=0.2, handicap=30)
+    om = out.get("opponentModel") or {}
+    ok("Mentor 输出 opponentModel（level/name/topk/temperature/blunder）",
+       all(k in om for k in ("level", "topk", "temperature", "blunder")) and len(out["candidates"]) == 3,
+       str({k: om.get(k) for k in ("level", "topk", "temperature", "blunder")}))
+    sur = [c for c in out["candidates"] if c.get("pick") == "surprise"]
+    ok("奇兵候选理由含「对手有 xx% 概率」计算值，且候选带 oppMiss",
+       bool(sur) and all(any("对手有" in r["text"] and "概率" in r["text"] for r in c["reasons"])
+                         and "oppMiss" in c for c in sur))
+
+    # 9.7 导师算力必须严格高于当前难度 AI（否则无法指导赢棋）
+    import app as APP
+    ar = APP.ARENA
+    stronger, detail = True, []
+    for lv in APP.CFG["difficulty"]["levels"]:
+        lve = APP._eff_diff(lv["level"])
+        dep = APP._eff_analysis("fast")
+        mi = ar._mentor_budget(lve, dep, ar.builtin, ar.board.n)
+        detail.append((lv["level"], mi["visits"], mi["oppVisits"]))
+        if not mi.get("stronger") or mi["visits"] <= mi["oppVisits"]:
+            stronger = False
+    ok("导师算力严格高于当前难度 AI（5 档 × fast 讲解；max(讲解深度, 对手×1.5)）",
+       stronger, str(detail))
+
+
 def main():
     print("=" * 66)
     print("  两人围棋 · 自检套件")
@@ -621,8 +926,10 @@ def main():
     test_katago()
     test_pick_surprise()
     test_kids()
+    test_pro()
     test_handicap()
     test_schedule_and_gpu()
+    test_search_and_tactics_v2()
     good = sum(1 for _, v in PASS if v)
     print("\n" + "=" * 66)
     print(f"  结果：{good}/{len(PASS)} 通过")

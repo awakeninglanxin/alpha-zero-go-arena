@@ -42,7 +42,8 @@ class Node:
 
 class MCTS:
     def __init__(self, net, c_puct=1.5, dirichlet_alpha=0.03, noise_eps=0.0,
-                 fpu_reduction=0.2, quiesce_plies=1):
+                 fpu_reduction=0.2, quiesce_plies=1, batch_size=1,
+                 virtual_loss=1.0, reuse_tree=True):
         self.net = net
         self.c_puct = c_puct
         self.dirichlet_alpha = dirichlet_alpha
@@ -52,11 +53,24 @@ class MCTS:
         self.fpu_reduction = float(fpu_reduction)
         # 叶节点强制手延伸层数（0=关闭）；见 features.quiesce
         self.quiesce_plies = int(quiesce_plies)
+        # 批处理模拟（叶子并行 + 虚拟损失）：CPU 默认 1（退化为原串行路径），GPU 可设 8~32
+        self.batch_size = max(1, int(batch_size))
+        self.virtual_loss = float(virtual_loss)
+        # 树复用：同一局连续分析/落子时，沿用上次搜索树中与当前盘面一致的子树
+        self.reuse_tree = bool(reuse_tree)
+        self.last_root = None
+        # 多局面树缓存：悬停预判/导师分析/落子交替调用时各自命中自己的上次搜索树
+        self._roots = {}
+        self._root_order = []
 
     # ------------------------------------------------------------ 展开
     def _expand(self, node, add_noise=False):
+        p, v_black, _, _ = self.net.predict(node.board)
+        return self._expand_with(node, p, v_black, add_noise=add_noise)
+
+    def _expand_with(self, node, p, v_black, add_noise=False):
+        """用已算好的 (p, v_black) 展开节点（批处理路径与单步路径共用）。"""
         board = node.board
-        p, v_black, _, _ = self.net.predict(board)
         legal = board.legal_moves()
         s = sum(p[m] for m in legal) or 1.0
         priors = {m: p[m] / s for m in legal}
@@ -117,25 +131,180 @@ class MCTS:
         best.materialize()
         return best
 
-    # ------------------------------------------------------------ 主搜索
-    def search(self, board, visits=64, add_noise=False):
-        root = Node(board=board.clone(), to_play=board.to_play)
-        for _ in range(max(1, int(visits))):
+    # ------------------------------------------------------------ 树复用
+    @staticmethod
+    def _state_key(board):
+        return (board.n, round(float(board.komi), 2), board.rule,
+                board.position_key(), board.ko, board.passes)
+
+    def _reuse_root(self, board):
+        """按 棋盘/行棋方/劫/连续pass/贴目/规则 查缓存，命中则直接沿用该子树。"""
+        try:
+            key = self._state_key(board)
+        except Exception:
+            return None
+        node = self._roots.get(key)
+        if node is None:
+            # 兼容：调用方手动指定过 last_root 且新盘面是其子节点
+            r = self.last_root
+            if r is None:
+                return None
+            try:
+                key_bytes = board.position_key()
+            except Exception:
+                return None
+            stack = [(r, 0)]
+            while stack:
+                nd, d = stack.pop()
+                nb = nd.board
+                if (nb is not None and nb.position_key() == key_bytes
+                        and nb.ko == board.ko and nb.passes == board.passes):
+                    node = nd
+                    break
+                if d >= 8 or nb is None:
+                    continue
+                for ch in nd.children.values():
+                    if ch.board is not None:
+                        stack.append((ch, d + 1))
+            if node is None:
+                return None
+        node.parent = None
+        return node
+
+    def _remember_root(self, root):
+        try:
+            key = self._state_key(root.board)
+        except Exception:
+            return
+        self._roots[key] = root
+        self._root_order.append(key)
+        while len(self._root_order) > 16:
+            old = self._root_order.pop(0)
+            if self._roots.get(old) is not root:
+                self._roots.pop(old, None)
+
+    # ------------------------------------------------------------ 单步模拟
+    def _simulate(self, root, add_noise=False):
+        node = root
+        path = [root]
+        while node.expanded and not node.board.is_over():
+            node = self._select(node)
+            path.append(node)
+        if node.board.is_over():
+            z = node.board.result_black()
+            v = z if node.to_play == 1 else -z
+        else:
+            v = self._expand(node, add_noise=(add_noise and node is root))
+        leaf_player = node.to_play
+        for a in path:
+            a.N += 1
+            a.W += v if a.to_play == leaf_player else -v
+            a.Q = a.W / a.N
+
+    # ------------------------------------------------------------ 批处理模拟
+    def _simulate_batch(self, root, count, add_noise=False):
+        """一轮收集 count 个叶子并行评估（虚拟损失 + 一次 predict_batch 前向）。
+
+        虚拟损失：沿路径对被选中的节点做 N+=1、W+=virtual_loss（其 Q 升高，
+        父节点看它是 -Q → 变差），避免同一分支被整批重复选中；
+        评估完成后按快照逆序还原，再用真实值逐个 backup。
+        """
+        entries = []
+        for _ in range(count):
             node = root
             path = [root]
             while node.expanded and not node.board.is_over():
                 node = self._select(node)
                 path.append(node)
-            if node.board.is_over():
-                z = node.board.result_black()
-                v = z if node.to_play == 1 else -z
-            else:
-                v = self._expand(node, add_noise=(add_noise and node is root))
-            leaf_player = node.to_play
-            for a in path:
+            snaps = []
+            for a in path[1:]:
+                snaps.append((a, a.N, a.W, a.Q))
                 a.N += 1
-                a.W += v if a.to_play == leaf_player else -v
+                a.W += self.virtual_loss
                 a.Q = a.W / a.N
+            entries.append({"node": node, "path": path, "snaps": snaps,
+                            "leaf_player": node.to_play, "v": None})
+
+        uniq, seen = [], set()
+        for e in entries:
+            nd = e["node"]
+            if nd.board.is_over() or nd.expanded:
+                continue
+            nid = id(nd)
+            if nid not in seen:
+                seen.add(nid)
+                uniq.append(nd)
+        preds = {}
+        if uniq:
+            boards = [nd.board for nd in uniq]
+            if hasattr(self.net, "predict_batch"):
+                outs = self.net.predict_batch(boards)
+            else:
+                outs = [self.net.predict(b) for b in boards]
+            for nd, out in zip(uniq, outs):
+                preds[id(nd)] = (out[0], out[1])
+
+        for e in reversed(entries):
+            for a, n0, w0, q0 in reversed(e["snaps"]):
+                a.N, a.W, a.Q = n0, w0, q0
+
+        expanded = {}
+        for e in entries:
+            nd = e["node"]
+            if nd.board.is_over():
+                z = nd.board.result_black()
+                e["v"] = z if nd.to_play == 1 else -z
+                continue
+            nid = id(nd)
+            if nid in preds and nid not in expanded:
+                p, vb = preds[nid]
+                v = self._expand_with(nd, p, vb, add_noise=(add_noise and nd is root))
+                expanded[nid] = v
+                e["v"] = v
+            elif nid in expanded:
+                e["v"] = expanded[nid]
+            else:
+                e["v"] = self._expand(nd)
+
+        for e in entries:
+            v, lp = e["v"], e["leaf_player"]
+            for a in e["path"]:
+                a.N += 1
+                a.W += v if a.to_play == lp else -v
+                a.Q = a.W / a.N
+
+    # ------------------------------------------------------------ 主搜索
+    def search(self, board, visits=64, add_noise=False, root=None, reuse=True):
+        reused = root is not None
+        if root is None and reuse and self.reuse_tree and not add_noise:
+            root = self._reuse_root(board)
+            reused = root is not None
+        if root is None:
+            root = Node(board=board.clone(), to_play=board.to_play)
+        # 复用树时 visits 视为「该局面的目标总访问数」：已有 N 足够就直接返回（同一局面二次分析瞬时完成）
+        remaining = max(1, int(visits)) - (root.N if reused else 0)
+        if remaining <= 0:
+            if self.reuse_tree:
+                self.last_root = root
+                self._remember_root(root)
+            return root
+        # 根未展开时先单次展开（避开批量里对同一根重复评估）
+        if not root.expanded and not root.board.is_over():
+            self._simulate(root, add_noise=add_noise)
+            remaining -= 1
+        if remaining > 0:
+            if self.batch_size <= 1:
+                for _ in range(remaining):
+                    self._simulate(root)
+            else:
+                left = remaining
+                while left > 0:
+                    b = min(self.batch_size, left)
+                    self._simulate_batch(root, b, add_noise=add_noise)
+                    left -= b
+        if self.reuse_tree and not add_noise:
+            self.last_root = root
+            self._remember_root(root)
         return root
 
     # ------------------------------------------------------------ 结果

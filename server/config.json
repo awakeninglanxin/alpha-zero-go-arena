@@ -106,6 +106,19 @@
     "katagoCudaExe": "third_party/katago_gpu/katago.exe",
     "katagoGpuModel": "third_party/net_gpu.txt.gz"
   },
+  "mcts": {
+    "note": "内置 AlphaZero 搜索：GPU 时批处理叶子并行（虚拟损失），CPU 时串行；树复用同一局连续分析直接沿用子树；quiescePlies 为叶节点强制手延伸层数（0=关闭）。",
+    "quiescePlies": 1,
+    "batchSizeCpu": 1,
+    "batchSizeGpu": 8,
+    "virtualLoss": 1.0,
+    "reuseTree": true
+  },
+  "mentor": {
+    "note": "奇兵分 = cold·冷门度 + tactic·手段分 + miss·对手漏算概率；miss 来自当前难度档的真实选点模型。strengthMultiplier 保证导师搜索访问数严格高于当前难度 AI（max(讲解深度, 对手实际访问数 × 倍率)）。",
+    "surpriseWeights": {"cold": 0.40, "tactic": 0.35, "miss": 0.25},
+    "strengthMultiplier": 1.5
+  },
   "katago": {
     "exe": "third_party/katago/katago.exe",
     "cfg": "third_party/analysis_local.cfg",

@@ -222,7 +222,7 @@
   var KIND = { winrate: "胜率", score: "目差", search: "搜索", capture: "提子",
                atari: "打吃", connect: "连接", cut: "分断", rescue: "补气",
                warn: "注意", shape: "棋理", pv: "变化", compare: "对比", gain: "收益",
-               surprise: "奇兵", sacrifice: "弃子妙手" };
+               surprise: "奇兵", sacrifice: "弃子妙手", ladder: "征子", ko: "劫争" };
 
   function renderMentor() {
     if (!A) return;
@@ -307,6 +307,13 @@
       "<b>为何不高于 50%</b>：AI 对手与导师共用同一引擎，双方都下最佳时 50% 就是均衡点；黑先贴 7.5 目使开局黑方略低于 50%。这是「从当前局面走到终局的预测胜率」，不是「按推荐下的胜率」，更不是「你赢这个 AI 的概率」。想赢请调低难度档，右上角即给出该档参考胜率。<br>" +
       (A.vsAi ? "<b>对 AI 参考胜率</b>：" + A.vsAi.formula + "；本档失误率 " +
         (A.vsAi.blunder * 100).toFixed(1) + "%，" + A.vsAi.note + "<br>" : "") +
+      (A.opponentModel ? "<b>对手漏算模型</b>：当前「" + (A.opponentModel.name || "—") + "」档" +
+        "（Top-" + A.opponentModel.topk + "、温度 " + A.opponentModel.temperature +
+        "、有效失误率 " + (A.opponentModel.blunder * 100).toFixed(1) + "%）；" +
+        "奇兵分 = 0.40·冷门度 + 0.35·手段分 + 0.25·对手漏算概率 miss = 1 − Q_对手(m)。<br>" : "") +
+      (A.mentorInfo ? "<b>导师算力</b>：本局面导师搜索 <b>" + A.mentorInfo.visits +
+        "</b> 次，当前难度 AI 实际 <b>" + A.mentorInfo.oppVisits + "</b> 次（导师是它的 <b>×" +
+        A.mentorInfo.ratio + "</b>，严格更深）；" + A.mentorInfo.rule + "<br>" : "") +
       "<b>为何多个点胜率完全相同</b>：开局镜像/对称点在数学上等价，6-block 小网络 + 有限访问数会给它们完全相同的评估值，表中已标「对称等价」，不是数值错误； |Δ|&lt;1pt 标「≈」是低算力噪声。落子后区分度会明显增大。<br>" +
       (A.engine === "katago"
         ? "<b>精度</b>：KataGo 神经网络 + MCTS 给出的真实评估（本机 6-block 小网络，CPU 推理；非满血 b28 大模型）。"
@@ -418,6 +425,30 @@
     status(msg.replace("…", "完成。"));
   }
 
+  // ------------------------------------------------------------ 显示选项持久化（v2：整包 JSON，默认全勾）
+  var PREF_KEY = "go.display.v2";
+  function saveDisplayPrefs() {
+    try {
+      localStorage.setItem(PREF_KEY, JSON.stringify({
+        heat: $("chkHeat") ? $("chkHeat").checked : true,
+        auto: $("chkAuto") ? $("chkAuto").checked : true,
+        own: $("chkOwn") ? $("chkOwn").checked : true,
+        aid: $("chkAid") ? $("chkAid").checked : true,
+        view3d: $("chk3d") ? $("chk3d").checked : true
+      }));
+    } catch (e) {}
+  }
+  function loadDisplayPrefs() {
+    var p = null;
+    try { p = JSON.parse(localStorage.getItem(PREF_KEY) || "null"); } catch (e) {}
+    if (!p || typeof p !== "object") return;   // 首次访问 / 旧版：保持 HTML 默认（全勾）
+    if ("heat" in p && $("chkHeat")) $("chkHeat").checked = !!p.heat;
+    if ("auto" in p && $("chkAuto")) $("chkAuto").checked = !!p.auto;
+    if ("own" in p && $("chkOwn")) $("chkOwn").checked = !!p.own;
+    if ("aid" in p && $("chkAid")) $("chkAid").checked = !!p.aid;
+    if ("view3d" in p && $("chk3d")) $("chk3d").checked = !!p.view3d;
+  }
+
   // ------------------------------------------------------------ 事件绑定
   function bind() {
     var svg = $("board");
@@ -482,20 +513,18 @@
         if ($("chkAuto").checked) analyze();
       });
     });
-    ["chkHeat", "chkOwn", "chk3d"].forEach(function (id) {
-      $(id).addEventListener("change", function () {
-        try { localStorage.setItem("go.view3d", $("chk3d").checked ? "1" : "0"); } catch (e) {}
-        draw();
+    // 显示选项：默认全部勾选（HTML checked）；只有用户手动改过才写入 go.display.v2。
+    // 旧版零散 key（go.view3d / go.aid）不再读取，避免旧默认值把勾选覆盖成不勾。
+    loadDisplayPrefs();
+    ["chkHeat", "chkAuto", "chkOwn", "chkAid", "chk3d"].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.addEventListener("change", function () {
+        saveDisplayPrefs();
+        if (id === "chkAuto") { if (el.checked) analyze(); }
+        else draw();
       });
     });
-    try { $("chk3d").checked = localStorage.getItem("go.view3d") === "1"; } catch (e) {}
-    if ($("chkAid")) {
-      $("chkAid").addEventListener("change", function () {
-        try { localStorage.setItem("go.aid", this.checked ? "1" : "0"); } catch (e) {}
-        draw();
-      });
-      try { $("chkAid").checked = localStorage.getItem("go.aid") === "1"; } catch (e) {}
-    }
     if ($("selSize")) {
       $("selSize").addEventListener("change", function () { syncHandicapOptions("0"); });
     }
@@ -524,15 +553,22 @@
     });
   }
 
-  // ------------------------------------------------------------ 模式切换（对弈台 / 少儿训练）
+  // ------------------------------------------------------------ 模式切换（对弈台 / 少儿训练 / 专业训练）
   function setTab(tab) {
-    if (tab !== "kids") tab = "duel";
+    if (tab !== "kids" && tab !== "pro") tab = "duel";
     document.body.classList.toggle("tab-kids", tab === "kids");
+    document.body.classList.toggle("tab-pro", tab === "pro");
     if ($("kidsView")) $("kidsView").hidden = tab !== "kids";
+    if ($("proView")) $("proView").hidden = tab !== "pro";
     TABS.forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-tab") === tab); });
     try { localStorage.setItem("go.tab", tab); } catch (e) {}
     if (tab === "kids") { if (window.KidsView) window.KidsView.show(); }
-    else { if (window.KidsView) window.KidsView.hide(); draw(); }
+    else if (tab === "pro") { if (window.ProView) window.ProView.show(); }
+    else {
+      if (window.KidsView) window.KidsView.hide();
+      if (window.ProView) window.ProView.hide();
+      draw();
+    }
     try { window.scrollTo(0, 0); } catch (e) {}
   }
 
@@ -547,7 +583,11 @@
     $("selHandicap").value = String(p.handicap || 0);
     if ($("chkAid")) {
       $("chkAid").checked = !!p.aid;
-      try { localStorage.setItem("go.aid", p.aid ? "1" : "0"); } catch (e) {}
+      saveDisplayPrefs();
+    }
+    if (p.difficulty && $("selDiff")) {
+      $("selDiff").value = String(p.difficulty);
+      await api("/api/difficulty", { level: parseInt(p.difficulty, 10) });
     }
     await newGame();
   }

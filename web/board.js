@@ -186,31 +186,13 @@ window.GoBoardView = (function () {
     }
 
     // ⑦ 候选着点：与右侧「候选着点」表格严格一一对应（几条就画几条，不再截断为 3）
+    // 盘面上只画「带序号 1/2/3 的虚线圈（选中为实线圈）」；胜率不常驻显示，
+    // 移到该点位上时由 ⑨ 悬停提示给出「若下此子 胜率 xx.x%」（与右侧表格同一数值）。
     if (opt.showHeat && opt.candidates && opt.candidates.length) {
       var bg = el("g", {});
-      var W = 38, H = 16;
       // 候选圈：圈内直接写建议序号（1/2/3），半径放大到能容下数字
       var rc = rad * 0.86;
       var fsNum = Math.max(11, Math.min(22, rc * 0.95));
-      var occupied = [];   // 已占位矩形：徽章 + 主推变化的序号圆圈
-
-      // 先把 PV 第 2/3 步的虚线圈与序号球占住，避免徽章压上去
-      if (opt.pv && opt.pv.length > 1) {
-        opt.pv.slice(1, 3).forEach(function (idx) {
-          if (idx >= n * n) return;
-          var vx = px(n, idx % n), vy = py(n, (idx / n) | 0), rr = rad * 0.8 + 9;
-          occupied.push({ x: vx - rr, y: vy - rr, w: rr * 2, h: rr * 2 });
-        });
-      }
-      function collide(r) {
-        for (var i = 0; i < occupied.length; i++) {
-          var o = occupied[i];
-          if (r.x < o.x + o.w && r.x + r.w > o.x && r.y < o.y + o.h && r.y + r.h > o.y) return true;
-        }
-        return false;
-      }
-      function clampX(v) { return Math.max(1, Math.min(SIZE - W - 1, v)); }
-      function clampY(v) { return Math.max(1, Math.min(SIZE - H - 1, v)); }
 
       opt.candidates.forEach(function (c, ci) {
         if (c.move >= n * n) return;   // 虚着（pass）不在盘面画点
@@ -218,66 +200,46 @@ window.GoBoardView = (function () {
         var y = py(n, c.y !== undefined ? c.y : (c.move / n) | 0);
         var isSel = opt.selected === ci;
 
-        // ① 交叉点上的候选圈：圈内直接标出建议落子序号（数字在虚线圈里面）
+        // 交叉点上的候选圈：圈内直接标出建议落子序号（数字在虚线圈里面）
         bg.appendChild(el("circle", { cx: x, cy: y, r: rc,
                                       fill: isSel ? "#1d4ed8" : "#ffffff",
                                       "fill-opacity": isSel ? 0.94 : 0.9,
                                       stroke: "#1d4ed8", "stroke-width": isSel ? 2.6 : 1.7,
                                       "stroke-dasharray": isSel ? "" : "3.2 2.2",
-                                      opacity: isSel ? 1 : 0.92 }));
+                                      opacity: isSel ? 1 : 0.92,
+                                      "data-cand": ci }));
         var tn = el("text", { x: x, y: y + fsNum * 0.36, "text-anchor": "middle",
                               "font-size": fsNum, "font-weight": "800", "font-family": "sans-serif",
                               "pointer-events": "none",
                               fill: isSel ? "#ffffff" : "#1d4ed8" });
         tn.textContent = String(ci + 1);
         bg.appendChild(tn);
-
-        // ② 胜率徽章（只写胜率，序号已在圈内）：优先点上方；冲突时上下左右错层
-        var up = y - rad - H - 4, down = y + rad + 4;
-        // 优先纵向错层（徽章仍贴着自己那个点），最后才左右挪，避免被推到棋盘边缘外
-        var spots = [
-          { x: x - W / 2, y: up }, { x: x - W / 2, y: down },
-          { x: x - W / 2, y: up - (H + 3) }, { x: x - W / 2, y: down + (H + 3) },
-          { x: x - W / 2 - (W + 4), y: up }, { x: x - W / 2 + (W + 4), y: up },
-          { x: x - W / 2, y: up - 2 * (H + 3) }, { x: x - W / 2, y: down + 2 * (H + 3) },
-          { x: x - W / 2 - (W + 4), y: down }, { x: x - W / 2 + (W + 4), y: down }
-        ];
-        // 顶边一路点：上方没有空间，优先改放点位下方，避免徽章压住顶部坐标字母
-        if (up < 4) spots = [spots[1], spots[0]].concat(spots.slice(2));
-        var rect = null;
-        for (var k = 0; k < spots.length; k++) {
-          var cand = { x: clampX(spots[k].x), y: clampY(spots[k].y), w: W, h: H };
-          if (!collide(cand)) { rect = cand; break; }
-        }
-        if (!rect) rect = { x: clampX(spots[0].x), y: clampY(spots[0].y), w: W, h: H };
-        occupied.push(rect);
-
-        bg.appendChild(el("rect", { x: rect.x, y: rect.y, width: W, height: H, rx: 3,
-                                    fill: isSel ? "#1d4ed8" : "#ffffff",
-                                    stroke: isSel ? "#1d4ed8" : "#6b7280", "stroke-width": 1 }));
-        var tx = el("text", { x: rect.x + W / 2, y: rect.y + 11.5, "text-anchor": "middle",
-                              "font-size": 9.5, "font-weight": "700", "font-family": "sans-serif",
-                              fill: isSel ? "#ffffff" : "#111827" });
-        tx.textContent = (c.winrate * 100).toFixed(1) + "%";
-        bg.appendChild(tx);
       });
       svg.appendChild(bg);
     }
 
-    // ⑧ 主推变化：把第 2/3 步标在棋盘上
+    // ⑧ 主推变化：把第 2/3 步标在棋盘上（橙色，与蓝色候选圈区分）
+    //    第 2 步 = 对手最可能的应手（「应」），第 3 步 = 你接下来的续着（「续」）。
+    //    字直接写在虚线圈里的交叉点上（不再偏移画小球），一眼能看出是这条变化的点位。
+    //    这里不是「敌方将要下」，只是搜索树预测的一条变化；对手不一定照走。
     if (opt.pv && opt.pv.length > 1) {
       var pg = el("g", {});
+      var PVCOL = "#d97706";                       // 琥珀橙：和候选序号（蓝）区分开
+      var rcPv = rad * 0.8;
+      var fsPv = Math.max(12, Math.min(24, rcPv * 0.95));
       opt.pv.slice(1, 3).forEach(function (idx, j) {
         if (idx >= n * n) return;
         var x = px(n, idx % n), y = py(n, (idx / n) | 0);
-        pg.appendChild(el("circle", { cx: x, cy: y, r: rad * 0.8, fill: "none",
-                                      stroke: "#1d4ed8", "stroke-width": 2,
-                                      "stroke-dasharray": "3 2" }));
-        var bx = x + rad * 0.8, by2 = y + rad * 0.8;
-        pg.appendChild(el("circle", { cx: bx, cy: by2, r: 8.5, fill: "#1d4ed8" }));
-        var t = el("text", { x: bx, y: by2 + 3.5, "text-anchor": "middle", "font-size": 10,
-                             "font-weight": "700", fill: "#ffffff", "font-family": "sans-serif" });
-        t.textContent = String(j + 2);
+        pg.appendChild(el("circle", { cx: x, cy: y, r: rcPv,
+                                      fill: "#ffffff", "fill-opacity": 0.62,
+                                      stroke: PVCOL, "stroke-width": 2,
+                                      "stroke-dasharray": "3 2",
+                                      "data-pv": j + 2 }));
+        var t = el("text", { x: x, y: y + fsPv * 0.36, "text-anchor": "middle",
+                             "font-size": fsPv, "font-weight": "800",
+                             fill: PVCOL, "font-family": "sans-serif",
+                             "pointer-events": "none", "data-pv": j + 2 });
+        t.textContent = j === 0 ? "\u5e94" : "\u7eed";   // 应 = 对手最可能应手，续 = 你接下来的续着
         pg.appendChild(t);
       });
       svg.appendChild(pg);

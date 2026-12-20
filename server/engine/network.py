@@ -192,6 +192,29 @@ class Net:
         p = self.mask(board, p)
         return p, vb, lead, ownership
 
+    def predict_batch(self, boards):
+        """批量推理：返回 [(policy 概率表, value 黑视角, scoreLead, ownership), ...]。
+
+        * GPU/torch 路径：多张棋盘拼成一个 tensor 一次前向（批处理 MCTS 用）
+        * 无 torch 路径：逐张走 predict（与单张结果逐字段一致）
+        """
+        boards = list(boards)
+        if not boards:
+            return []
+        if self.torch_net is not None:
+            with torch.no_grad():
+                arr = [planes(b) for b in boards]
+                x = torch.tensor(arr, dtype=torch.float32, device=self.device)
+                logits, v = self.torch_net(x)
+                ps = torch.softmax(logits, dim=1).tolist()
+                vs = v.reshape(-1).tolist()
+                out = []
+                for b, p, vb in zip(boards, ps, vs):
+                    _, lead, ownership = features.evaluate(b)
+                    out.append((self.mask(b, p), float(vb), lead, ownership))
+                return out
+        return [self.predict(b) for b in boards]
+
     @staticmethod
     def mask(board, p):
         """非法点清零后重新归一化 —— 保证 MCTS 永远不会走到禁着点。"""

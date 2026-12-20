@@ -7,8 +7,34 @@ const path = require('path');
 const OUT = process.argv[2] || 'ui1';
 const SHOT = (n) => path.resolve(__dirname, `_${OUT}_${n}.png`);
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const BASE = 'http://127.0.0.1:8772';
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
+// 测试专用隔离服务：独立端口 + 临时 GO_DATA_DIR，不碰用户真实的 data/*_progress.json
+const TEST_PORT = parseInt(process.env.GO_TEST_PORT || '8773', 10);
+const BASE = process.env.GO_TEST_BASE || ('http://127.0.0.1:' + TEST_PORT);
+const PY = process.env.GO_PYTHON || 'D:/Program Files/Python312/python.exe';
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+let __srv = null, __tmpData = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function startTestServer() {
+  if (process.env.GO_TEST_BASE) return;
+  __tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'go-ui-'));
+  __srv = spawn(PY, [path.join(PROJECT_ROOT, 'server', 'app.py')], {
+    cwd: PROJECT_ROOT,
+    env: Object.assign({}, process.env, { GO_PORT: String(TEST_PORT), GO_DATA_DIR: __tmpData, GO_NO_BROWSER: '1' }),
+    stdio: 'ignore',
+  });
+  for (let i = 0; i < 200; i++) {
+    try { const r = await fetch(BASE + '/healthz'); if (r.ok) return; } catch (e) {}
+    await sleep(250);
+  }
+  throw new Error('测试服务未就绪: ' + BASE);
+}
+function stopTestServer() {
+  try { if (__srv) __srv.kill(); } catch (e) {}
+  try { if (__tmpData) fs.rmSync(__tmpData, { recursive: true, force: true }); } catch (e) {}
+}
 const R = [];
 function chk(name, cond, detail) {
   R.push({ name, ok: !!cond, detail });
@@ -16,6 +42,7 @@ function chk(name, cond, detail) {
 }
 
 (async () => {
+  await startTestServer();
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--window-size=1560,1080']
@@ -53,6 +80,9 @@ function chk(name, cond, detail) {
   await page.goto(BASE + '/', { waitUntil: 'networkidle2', timeout: 30000 });
   await page.waitForFunction(() => window.ArenaApp && document.querySelectorAll('#candBody tr').length > 0, { timeout: 60000 });
   await sleep(300);
+  const defChk = await page.evaluate(() => ['chkHeat', 'chkAuto', 'chkOwn', 'chkAid', 'chk3d']
+    .map((id) => !!document.getElementById(id).checked));
+  chk('显示选项默认全部勾选（标出候选胜率/自动讲解/显示领地/少儿辅助/3D 立体棋盘）', defChk.every(Boolean), defChk);
 
   // ---------- ① 候选：3 个 + 奇兵 ----------
   const candInfo = await page.evaluate(() => {
@@ -67,6 +97,13 @@ function chk(name, cond, detail) {
     };
   });
   chk('候选表恰好 3 行 / 文案「3 个候选」', candInfo.n === 3 && candInfo.cnt.indexOf('3') === 0, candInfo.cnt);
+  const boardCandInfo = await page.evaluate(() => ({
+    rings: document.querySelectorAll('#board [data-cand]').length,
+    pct: Array.from(document.querySelectorAll('#board text'))
+      .filter((t) => /^\d{1,3}\.\d%$/.test((t.textContent || '').trim())).length,
+  }));
+  chk('盘面只画 3 个带序号的候选圈，胜率百分比不常驻显示（移到点位才显示）',
+      boardCandInfo.rings === 3 && boardCandInfo.pct === 0, JSON.stringify(boardCandInfo));
   const allTags = candInfo.rows.map((r) => r[r.length - 1]);
   const nSur = allTags.filter((t) => t.indexOf('奇兵') >= 0).length;
   chk('至少 2 个候选带「奇兵」标签（1 首选 + 奇兵）', nSur >= 2, allTags);
@@ -372,5 +409,6 @@ function chk(name, cond, detail) {
   const good = R.filter((x) => x.ok).length;
   console.log(`SUMMARY ${good}/${R.length}`);
   await browser.close();
+  stopTestServer();
   process.exit(good === R.length ? 0 : 1);
-})().catch((e) => { console.log('FATAL ' + (e && e.stack || e)); process.exit(2); });
+})().catch((e) => { console.log('FATAL ' + (e && e.stack || e)); stopTestServer(); process.exit(2); });
