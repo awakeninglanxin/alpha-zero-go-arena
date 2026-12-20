@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行时日志 / 临时产物
+server/_server.log
+third_party/katago_stderr.log
+analysis_logs/
+tests/_*.png
+tests/_ui_out.txt
+tests/_all_out.txt
+tests/_kids*_result.json
+tests/_bench_out.json
+tests/_ui_patch*.py
+_distill_smoke/
+distill_runs/
+runs/
+
+# 第三方二进制（按 README「快速开始」自行下载放置；网络与配置保留在仓库）
+third_party/katago/
+third_party/katago_gpu/
+third_party/katago-eigen.zip
+third_party/*.log
+
+# 浏览器测试用临时 profile
+_chrome_prof/
+*.tmp

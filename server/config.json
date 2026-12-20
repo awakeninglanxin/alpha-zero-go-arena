@@ -1,0 +1,115 @@
+{
+  "port": 8772,
+  "boardSizes": [
+    5,
+    7,
+    9,
+    13,
+    19
+  ],
+  "defaultSize": 19,
+  "defaultKomi": 7.5,
+  "defaultHuman": "B",
+  "defaultEngine": "auto",
+  "difficulty": {
+    "default": 2,
+    "note": "仿三人象棋专利版：5 档下拉、默认第 2 档、越界值夹到最高档不报错。围棋的档 = MCTS 模拟数 + 选点温度。",
+    "levels": [
+      {
+        "level": 1,
+        "name": "新手",
+        "visits": 24,
+        "temperature": 1.0,
+        "topk": 5,
+        "desc": "常有随手，适合刚学规则",
+        "aiLabel": "会占角但常漏打吃"
+      },
+      {
+        "level": 2,
+        "name": "入门",
+        "visits": 64,
+        "temperature": 0.5,
+        "topk": 3,
+        "desc": "默认档，会基本攻防",
+        "aiLabel": "会提子、会补气"
+      },
+      {
+        "level": 3,
+        "name": "进阶",
+        "visits": 160,
+        "temperature": 0.2,
+        "topk": 2,
+        "desc": "会打吃/连接/分断",
+        "aiLabel": "有局部战术"
+      },
+      {
+        "level": 4,
+        "name": "大师",
+        "visits": 400,
+        "temperature": 0.0,
+        "topk": 1,
+        "desc": "始终取搜索最优",
+        "aiLabel": "稳定不失误"
+      },
+      {
+        "level": 5,
+        "name": "宗师",
+        "visits": 800,
+        "temperature": 0.0,
+        "topk": 1,
+        "desc": "最强档，CPU 上较慢",
+        "aiLabel": "满算力"
+      }
+    ]
+  },
+  "handicap": {
+    "default": 0,
+    "min": 0,
+    "max": 100,
+    "step": 5,
+    "note": "自动放水：0=不放水，100=最大放水。叠加在难度档之上，按有效失误率让 AI 改走靠后的次优着点；不改变导师的搜索深度。"
+  },
+  "analysis": {
+    "default": "standard",
+    "note": "导师分析深度独立于 AI 难度，改讲解深度不会改变对手强弱。",
+    "levels": [
+      {
+        "key": "fast",
+        "name": "快速",
+        "visits": 60,
+        "desc": "约 1 秒"
+      },
+      {
+        "key": "standard",
+        "name": "标准",
+        "visits": 200,
+        "desc": "推荐，约 2-4 秒"
+      },
+      {
+        "key": "deep",
+        "name": "深度",
+        "visits": 500,
+        "desc": "约 5-15 秒"
+      }
+    ]
+  },
+  "topK": 3,
+  "pvLen": 3,
+  "gpu": {
+    "note": "有 GPU 时自动生效：KataGo 用 CUDA 版、内置网放上显卡；难度档/分析深度访问数按倍数放大（CPU 做搜索树与规则、GPU 做网络推理）。无 GPU 时全部按原 CPU 基线。",
+    "visitMultiplier": 3,
+    "analysisMultiplier": 3,
+    "builtinCaps": {
+      "cpu": { "9": 400, "13": 220, "19": 120, "default": 120 },
+      "gpu": { "9": 1500, "13": 1000, "19": 800, "default": 300 }
+    },
+    "katagoCudaExe": "third_party/katago_gpu/katago.exe",
+    "katagoGpuModel": "third_party/net_gpu.txt.gz"
+  },
+  "katago": {
+    "exe": "third_party/katago/katago.exe",
+    "cfg": "third_party/analysis_local.cfg",
+    "model": "third_party/net.txt.gz",
+    "timeout": 90
+  }
+}

@@ -1,0 +1,630 @@
+# -*- coding: utf-8 -*-
+"""两人围棋 · 本地 HTTP 服务（标准库 ThreadingHTTPServer，零第三方依赖）
+
+路由（风格对齐三人象棋专利版：/api/state 快照、/healthz 探活、__STAMP__ 防缓存）
+  GET  /                 -> 对弈台
+  GET  /api/board        -> 棋盘几何（尺寸 / 星位 / 坐标）
+  GET  /api/state        -> 对局快照 + 档位 + 引擎状态
+  GET  /api/config       -> 难度档 / 分析档 / 棋盘档
+  GET  /healthz          -> {"ok":true}
+  POST /api/new          -> {size,komi,rule,human} 开新局
+  POST /api/play         -> {x,y} 人类落子（只读校验轮次）
+  POST /api/pass         -> 停一手
+  POST /api/ai           -> AI 走一步（按难度档）
+  POST /api/analyze      -> {top_k,pv_len} 导师分析，**只读不落子**
+  POST /api/predict      -> {x,y} 悬停预判：若在此落子，胜率多少（只读不落子，带缓存）
+  POST /api/undo         -> {plies:2} 悔棋
+  POST /api/difficulty   -> {level:1..5} 难度档（越界夹到最高档，不报错）
+  POST /api/analysis     -> {depth:fast|standard|deep}
+  POST /api/engine       -> {mode:auto|katago|builtin}
+  POST /api/resign       -> 认输
+"""
+from __future__ import annotations
+import json
+import os
+import random
+import sys
+import threading
+import time
+import webbrowser
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+_STAMP = str(int(time.time()))
+CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
+WEB = os.path.join(ROOT, "web")
+MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
+        ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon"}
+
+from engine import (                                    # noqa: E402
+    GoBoard, BLACK, WHITE, EMPTY, IllegalMove, star_points,
+    Net, MCTS, Mentor, BuiltinEngine, KataGoBridge, compute,
+    handicap_points, handicap_allowed,
+)
+from kids import KidsTrainer                              # noqa: E402
+
+# ---------------------------------------------------------------- GPU 探测（一次，启动时）
+GPU = compute.detect_gpu()
+CFG.setdefault("gpu", {}).update({
+    "available": bool(GPU.get("available")),
+    "name": GPU.get("name", ""),
+    "backend": GPU.get("backend", "cpu"),
+    "torch_cuda": bool(GPU.get("torch_cuda")),
+    "katago_gpu_exe": GPU.get("katago_gpu_exe", ""),
+})
+_GPU_MULT = float(CFG["gpu"].get("visitMultiplier", 3))
+_AN_MULT = float(CFG["gpu"].get("analysisMultiplier", 3))
+for _lv in CFG["difficulty"]["levels"]:
+    _lv["gpuVisits"] = (int(round(int(_lv["visits"]) * _GPU_MULT))
+                        if GPU.get("available") else int(_lv["visits"]))
+for _dp in CFG["analysis"]["levels"]:
+    _dp["gpuVisits"] = (int(round(int(_dp["visits"]) * _AN_MULT))
+                        if GPU.get("available") else int(_dp["visits"]))
+
+
+def _gpu_on():
+    return bool(GPU.get("available"))
+
+
+def _norm_handicap(n, value):
+    """让子数规范化：不在该路数允许档位里 → 取不超过它的最近档（0 = 不让子）"""
+    allowed = handicap_allowed(n)
+    try:
+        v = int(value)
+    except Exception:
+        return 0
+    if v not in allowed:
+        lower = [a for a in allowed if a <= v]
+        v = lower[-1] if lower else 0
+    return v
+
+
+def _diff(level):
+    levels = CFG["difficulty"]["levels"]
+    try:
+        lv = int(level)
+    except Exception:
+        lv = CFG["difficulty"]["default"]
+    lv = max(1, min(len(levels), lv))                   # 越界夹到最高/最低档，不报错
+    return levels[lv - 1]
+
+
+def _analysis(depth):
+    levels = CFG["analysis"]["levels"]
+    for d in levels:
+        if d["key"] == depth:
+            return d
+    return next(d for d in levels if d["key"] == CFG["analysis"]["default"])
+
+
+def _eff_diff(level):
+    """当前算力下「实际生效」的难度档：有 GPU 时访问数 ×multiplier（更深的搜索、同样风格）。"""
+    lv = dict(_diff(level))
+    lv["baseVisits"] = int(lv["visits"])
+    if _gpu_on():
+        lv["visits"] = int(round(int(lv["visits"]) * _GPU_MULT))
+    lv["gpu"] = _gpu_on()
+    return lv
+
+
+def _eff_analysis(depth):
+    """当前算力下「实际生效」的讲解深度：GPU 上把导师分析访问数一起放大。"""
+    d = dict(_analysis(depth))
+    d["baseVisits"] = int(d["visits"])
+    if _gpu_on():
+        d["visits"] = int(round(int(d["visits"]) * _AN_MULT))
+    return d
+
+
+def _builtin_cap(n):
+    """内置引擎在给定路数上的访问数上限：CPU 保守、GPU 解除上限（配合 quiesce/FPU）。"""
+    caps = CFG.get("gpu", {}).get("builtinCaps", {})
+    tab = caps.get("gpu" if _gpu_on() else "cpu", {})
+    return int(tab.get(str(n), tab.get("default", 120)))
+
+
+def _blunder(lv, handicap):
+    """有效失误率（唯一权威公式）：难度档基线 + 自动放水滑条叠加。
+
+    AI 实际选点、导师「对当前 AI 参考胜率」、前端滑条即时预览三处共用，
+    保证界面上的数字与 AI 的真实行为一致。
+        base     = (1 - 1/topk) × min(1, temperature)
+        blunder  = min(0.95, base + (1 - base) × 放水/100)
+    """
+    base = (1.0 - 1.0 / max(1.0, float(lv["topk"]))) * min(1.0, float(lv["temperature"]))
+    h = max(0.0, min(1.0, float(handicap) / 100.0))
+    return min(0.95, base + (1.0 - base) * h)
+
+
+def _clamp_hc(value):
+    hc = CFG.get("handicap", {})
+    lo = int(hc.get("min", 0))
+    hi = int(hc.get("max", 100))
+    step = max(1, int(hc.get("step", 5)))
+    try:
+        v = int(value)
+    except Exception:
+        v = int(hc.get("default", 0))
+    v = max(lo, min(hi, v))
+    return max(lo, min(hi, int(round(v / step) * step)))
+
+
+class Arena:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cfg = CFG
+        self.difficulty = CFG["difficulty"]["default"]
+        self.handicap = int(CFG.get("handicap", {}).get("default", 0))
+        self.stones_handicap = 0          # 让子棋（0=不让子，2..9=黑先摆让子）
+        self.last_info = ""
+        self.depth = CFG["analysis"]["default"]
+        self.engine_mode = CFG["defaultEngine"]
+        self.human = BLACK if CFG["defaultHuman"] == "B" else WHITE
+        self.resigned = None
+        self.undo_stack = []
+        self.last_error = ""
+
+        self.net = Net(n=CFG["defaultSize"])
+        if GPU.get("torch_cuda"):
+            self.net.to("cuda")          # 有显卡：网络前向放 GPU，MCTS/规则/战术特征仍在 CPU
+        self.builtin = BuiltinEngine(self.net)
+        self.mcts = MCTS(self.net)
+        self.katago = None
+        self.katago_reason = ""
+        self._init_katago()
+        self.board = GoBoard(CFG["defaultSize"], CFG["defaultKomi"], "chinese")
+
+    # ---------------------------------------------------------- 引擎
+    def _init_katago(self):
+        try:
+            k = KataGoBridge()
+            if k.available():
+                self.katago = k
+                self.katago_reason = "已就绪"
+            else:
+                self.katago_reason = k.reason or "未知原因"
+        except Exception as e:
+            self.katago_reason = f"{type(e).__name__}: {e}"
+
+    def active_engine(self):
+        if self.engine_mode == "builtin":
+            return self.builtin
+        if self.katago is not None:
+            if not self.katago.available():
+                self.katago.ensure()
+            if self.katago.available():
+                return self.katago
+        return self.builtin
+
+    def engine_info(self):
+        e = self.active_engine()
+        try:
+            if e is self.katago:
+                label = getattr(e, "version", "KataGo")
+                net_note = "CUDA GPU" if getattr(e, "gpu_backend", False) else "Eigen CPU"
+                detail = (f"6-block 小网络 · {net_note} · 胜率口径 "
+                          f"{getattr(e, 'winrates_as', '?')}")
+            else:
+                label, detail = e.label()
+        except Exception:
+            label, detail = ("内置 AlphaZero 引擎", "")
+        return {"engine": "katago" if e is self.katago else "builtin",
+                "label": label, "detail": detail,
+                "mode": self.engine_mode,
+                "katagoAvailable": bool(self.katago and self.katago.available()),
+                "katagoReason": self.katago_reason,
+                "gpu": {"available": _gpu_on(), "name": GPU.get("name", ""),
+                        "backend": GPU.get("backend", "cpu"),
+                        "katagoGpu": bool(getattr(self.katago, "gpu_backend", False)),
+                        "torchCuda": bool(GPU.get("torch_cuda")),
+                        "visitMultiplier": _GPU_MULT if _gpu_on() else 1}}
+
+    # ---------------------------------------------------------- 对局
+    def new_game(self, size=None, komi=None, rule="chinese", human=None, handicap=None):
+        n = int(size or CFG["defaultSize"])
+        if n not in CFG["boardSizes"]:
+            n = CFG["defaultSize"]
+        if komi is None:
+            komi = CFG["defaultKomi"] if rule == "chinese" else 6.5
+        cnt = _norm_handicap(n, self.stones_handicap if handicap is None else handicap)
+        self.stones_handicap = cnt
+        self.board = GoBoard(n, float(komi), rule)
+        if cnt:
+            self.board.place_handicap(handicap_points(n, cnt))   # 黑棋摆让子，白先下
+        self.human = BLACK if (human or CFG["defaultHuman"]) == "B" else WHITE
+        if cnt:
+            self.human = BLACK          # 让子棋固定：人执黑（拿让子），AI 执白先下
+        self.undo_stack = []
+        self.resigned = None
+        self.last_info = ""
+        self.net = Net(n=n)
+        self.builtin = BuiltinEngine(self.net)
+        self.mcts = MCTS(self.net)
+        return self.state()
+
+    def push_undo(self):
+        self.undo_stack.append(self.board.clone())
+        if len(self.undo_stack) > 400:
+            self.undo_stack.pop(0)
+
+    def play(self, x, y):
+        b = self.board
+        if b.to_play != self.human:
+            raise IllegalMove("现在不是你的回合")
+        idx = b.xy_to_idx(int(x), int(y))
+        self.push_undo()
+        b.play(idx)
+        return self.state()
+
+    def pass_move(self):
+        self.push_undo()
+        self.board.play(self.board.pass_index)
+        return self.state()
+
+    def undo(self, plies=2):
+        for _ in range(max(1, min(int(plies), 10))):
+            if self.undo_stack:
+                self.board = self.undo_stack.pop()
+        self.resigned = None
+        return self.state()
+
+    # ---------------------------------------------------------- AI
+    def _sample(self, ranked, temperature, topk):
+        ranked = ranked[:max(1, int(topk))]
+        if temperature <= 0:
+            return ranked[0][0]
+        w = [max(1, v) ** (1.0 / temperature) for _, v in ranked]
+        r = random.random() * sum(w)
+        acc = 0.0
+        for (m, _), ww in zip(ranked, w):
+            acc += ww
+            if r <= acc:
+                return m
+        return ranked[0][0]
+
+    def ai_move(self):
+        b = self.board
+        ai = 3 - self.human
+        if b.to_play != ai:
+            return self.state()
+        lv = _eff_diff(self.difficulty)
+        blunder = _blunder(lv, self.handicap)
+        eng = self.active_engine()
+        try:
+            ranked, normal = [], b.pass_index
+            if eng is self.katago:
+                visits = max(80, min(int(lv["visits"]), 1600 if _gpu_on() else 400))
+                raw = eng.analyze(b.clone(), visits=visits)
+                ranked = [(m["move"], m["visits"]) for m in raw["moves"] if m["move"] < b.pass_index]
+                ranked.sort(key=lambda kv: kv[1], reverse=True)
+                normal = self._sample(ranked, lv["temperature"], lv["topk"]) if ranked else b.pass_index
+            else:
+                cap = _builtin_cap(b.n)
+                root = self.mcts.search(b.clone(), visits=min(int(lv["visits"]), cap))
+                ranked = [(m, ch.N) for m, ch in root.children.items() if m < b.pass_index]
+                ranked.sort(key=lambda kv: kv[1], reverse=True)
+                normal = self.mcts.choose(root, lv["temperature"], lv["topk"])
+
+            # 自动放水：按有效失误率改走「靠后」的次优着点；放水越大，越往后挑。
+            self.last_info = ""
+            if ranked and random.random() < blunder:
+                span = min(14, max(1, len(ranked) // 3))
+                depth = 1 + int((self.handicap / 100.0) * span)
+                k = min(len(ranked) - 1, depth + random.randint(0, 2))
+                move = ranked[k][0]
+                self.last_info = (f"让手：AI 改走第 {k + 1} 顺位 {b.idx_to_gtp(move)}"
+                                  f"（有效失误率 {blunder * 100:.0f}%）")
+            else:
+                move = normal
+            self.push_undo()
+            b.play(move)
+            self.last_error = ""
+        except Exception as e:
+            self.last_error = f"AI 落子失败：{type(e).__name__}: {e}"
+        return self.state()
+
+    # ---------------------------------------------------------- 落子胜率预判（悬停任意空点）
+    def _pred_eval(self, b2, idx, gtp, mover, visits=None):
+        """把该手落到克隆盘后，用当前引擎评估新局面；胜率 = 1 − 对手（下一手方）胜率。"""
+        eng = self.active_engine()
+        if eng is self.katago:
+            v = int(visits or (96 if _gpu_on() else 48))
+        else:
+            v = int(visits or (64 if _gpu_on() else 32))
+        try:
+            raw = eng.analyze(b2, visits=v, pv_len=2)
+            opp_wr = float(raw["root"]["winrate"])
+            wr = max(0.0, min(1.0, 1.0 - opp_wr))
+            lead = -float(raw["root"].get("scoreLead", 0.0) or 0.0)
+            return {"ok": True, "x": idx % b2.n, "y": idx // b2.n, "move": idx, "gtp": gtp,
+                    "winrate": round(wr, 4), "scoreLead": round(lead, 1),
+                    "visits": int(raw["root"].get("visits", v) or v),
+                    "engine": raw.get("engine", "builtin"),
+                    "color": "B" if mover == BLACK else "W",
+                    "evalOn": "child-position"}
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            self.last_error = msg
+            return {"ok": False, "move": idx, "gtp": gtp, "error": msg}
+
+    def predict(self, x, y, visits=None):
+        """悬停预判：只读，不落子、不改棋盘；同一局面同一落点带缓存。"""
+        try:
+            x, y = int(x), int(y)
+        except Exception:
+            return {"ok": False, "error": "坐标非法"}
+        with self.lock:
+            b = self.board
+            if not (0 <= x < b.n and 0 <= y < b.n):
+                return {"ok": False, "error": "坐标越界"}
+            idx = b.xy_to_idx(x, y)
+            gtp = b.idx_to_gtp(idx)
+            if b.stones[idx] != EMPTY:
+                return {"ok": True, "occupied": True, "x": x, "y": y, "move": idx, "gtp": gtp}
+            if idx == b.ko or not b.is_legal(idx):
+                return {"ok": True, "illegal": True, "x": x, "y": y, "move": idx, "gtp": gtp,
+                        "reason": "打劫禁着（不能马上提回）" if idx == b.ko else "禁入点（落下后无气）"}
+            key = (b.n, round(float(b.komi), 2), b.rule, b.move_no, b.to_play, idx,
+                   bytes(b.stones), self.engine_mode, self.depth)
+            cache = getattr(self, "_pred_cache", None)
+            if cache is None:
+                cache = self._pred_cache = {}
+            hit = cache.get(key)
+            if hit is not None:
+                out = dict(hit)
+                out["cached"] = True
+                return out
+            mover = b.to_play
+            b2 = b.clone()
+            b2.play(idx)
+        # 引擎评估在锁外执行，不阻塞 /api/state、/api/play 等请求
+        out = self._pred_eval(b2, idx, gtp, mover, visits)
+        if out.get("ok"):
+            with self.lock:
+                cache = self._pred_cache
+                cache[key] = dict(out)
+                if len(cache) > 300:
+                    for kk in list(cache)[:150]:
+                        cache.pop(kk, None)
+        return out
+
+    # ---------------------------------------------------------- 导师
+    def analyze(self, top_k=None, pv_len=None):
+        eng = self.active_engine()
+        depth = _eff_analysis(self.depth)
+        lv_eff = _eff_diff(self.difficulty)
+        mentor = Mentor(self.board.clone(), eng)
+        try:
+            out = mentor.analyze(visits=depth["visits"],
+                                 top_k=int(top_k or CFG["topK"]),
+                                 pv_len=int(pv_len or CFG["pvLen"]),
+                                 difficulty=lv_eff,
+                                 blunder=_blunder(lv_eff, self.handicap))
+            out["depth"] = depth["key"]
+            out["depthName"] = depth["name"]
+            out["error"] = ""
+            return out
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            self.last_error = msg
+            if eng is self.katago:                     # 引擎异常 → 自动降级再试一次
+                try:
+                    out = Mentor(self.board.clone(), self.builtin).analyze(
+                        visits=depth["visits"], top_k=CFG["topK"], pv_len=CFG["pvLen"],
+                        difficulty=lv_eff,
+                        blunder=_blunder(lv_eff, self.handicap))
+                    out["depth"] = depth["key"]
+                    out["depthName"] = depth["name"]
+                    out["error"] = f"KataGo 不可用已自动降级（{msg}）"
+                    return out
+                except Exception:
+                    pass
+            return {"error": msg, "engine": "builtin", "candidates": [], "heat": [],
+                    "root": {"winrate": 0.5, "scoreLead": 0, "visits": 0},
+                    "summary": f"分析失败：{msg}", "threeSteps": [], "ownership": [], "policy": []}
+
+    # ---------------------------------------------------------- 快照
+    def state(self):
+        s = self.board.snapshot()
+        lv = _diff(self.difficulty)
+        lvp = _eff_diff(self.difficulty)
+        dep = _analysis(self.depth)
+        s.update({
+            "build": _STAMP,
+            "human": "B" if self.human == BLACK else "W",
+            "ai": "B" if 3 - self.human == BLACK else "W",
+            "difficulty": self.difficulty,
+            "difficultyName": lv["name"],
+            "difficultyVisits": int(lvp["visits"]),
+            "difficultyBaseVisits": int(lvp["baseVisits"]),
+            "handicap": self.handicap,
+            "stonesHandicap": self.stones_handicap,
+            "handicapBlunder": _blunder(lv, self.handicap),
+            "lastInfo": self.last_info,
+            "depth": self.depth,
+            "depthName": dep["name"],
+            "engineInfo": self.engine_info(),
+            "resigned": self.resigned,
+            "error": self.last_error,
+            "cfg": {
+                "sizes": CFG["boardSizes"], "topK": CFG["topK"], "pvLen": CFG["pvLen"],
+                "difficulty": CFG["difficulty"], "analysis": CFG["analysis"],
+                "handicap": CFG.get("handicap", {}),
+                "gpu": CFG.get("gpu", {}),
+                "handicapStones": {str(n): handicap_allowed(n) for n in CFG["boardSizes"]},
+            },
+        })
+        return s
+
+
+ARENA = Arena()
+KIDS = KidsTrainer()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False)
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8", "replace") or "{}")
+        except Exception:
+            return {}
+
+    def _static(self, rel):
+        path = os.path.normpath(os.path.join(WEB, rel.lstrip("/")))
+        if not path.startswith(WEB) or not os.path.isfile(path):
+            return self._send(404, {"error": "not found"})
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".html", ".htm"):
+            with open(path, "r", encoding="utf-8") as f:
+                body = f.read().replace("__STAMP__", _STAMP)
+            return self._send(200, body.encode("utf-8"), MIME.get(ext, "text/html; charset=utf-8"))
+        with open(path, "rb") as f:
+            return self._send(200, f.read(), MIME.get(ext, "application/octet-stream"))
+
+    def _ok(self, fn):
+        try:
+            with ARENA.lock:
+                self._send(200, fn())
+        except IllegalMove as e:
+            self._send(400, {"error": str(e), "state": ARENA.state()})
+        except Exception as e:
+            self._send(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p in ("/", "/index.html"):
+            return self._static("index.html")
+        if p == "/healthz":
+            return self._send(200, {"ok": True})
+        if p == "/favicon.ico":
+            svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                   '<circle cx="16" cy="16" r="13" fill="#111827"/>'
+                   '<ellipse cx="11" cy="11" rx="4" ry="2.6" fill="#ffffff" opacity="0.35"/></svg>')
+            return self._send(200, svg, "image/svg+xml")
+        if p == "/api/board":
+            with ARENA.lock:
+                b = ARENA.board
+                from engine.goboard import LETTERS
+                return self._send(200, {
+                    "size": b.n, "stars": star_points(b.n),
+                    "cols": [LETTERS[i] for i in range(b.n)],
+                    "rows": list(range(b.n, 0, -1)),
+                    "passIndex": b.pass_index, "build": _STAMP,
+                })
+        if p == "/api/state":
+            return self._ok(lambda: ARENA.state())
+        if p == "/api/config":
+            return self._send(200, {"cfg": ARENA.cfg, "engine": ARENA.engine_info()})
+        if p == "/api/kids/curriculum":
+            return self._send(200, KIDS.handle(p, {}))
+        if p == "/api/kids/progress":
+            return self._send(200, KIDS.handle(p, {}))
+        return self._static(p)
+
+    def do_POST(self):
+        p = self.path.split("?")[0]
+        d = self._body()
+        if p.startswith("/api/kids/"):
+            try:
+                return self._send(200, KIDS.handle(p, d))
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        if p == "/api/new":
+            return self._ok(lambda: ARENA.new_game(d.get("size"), d.get("komi"),
+                                                   d.get("rule", "chinese"), d.get("human"),
+                                                   d.get("handicap", 0)))
+        if p == "/api/play":
+            return self._ok(lambda: ARENA.play(d.get("x", -1), d.get("y", -1)))
+        if p == "/api/pass":
+            return self._ok(lambda: ARENA.pass_move())
+        if p == "/api/ai":
+            return self._ok(lambda: ARENA.ai_move())
+        if p == "/api/undo":
+            return self._ok(lambda: ARENA.undo(d.get("plies", 2)))
+        if p == "/api/analyze":
+            return self._ok(lambda: ARENA.analyze(d.get("top_k"), d.get("pv_len")))
+        if p == "/api/predict":
+            try:
+                return self._send(200, ARENA.predict(d.get("x"), d.get("y")))
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+        if p == "/api/difficulty":
+            def f():
+                ARENA.difficulty = _diff(d.get("level"))["level"]
+                return ARENA.state()
+            return self._ok(f)
+        if p == "/api/handicap":
+            def f():
+                ARENA.handicap = _clamp_hc(d.get("value"))
+                return ARENA.state()
+            return self._ok(f)
+        if p == "/api/analysis":
+            def f():
+                ARENA.depth = _analysis(d.get("depth"))["key"]
+                return ARENA.state()
+            return self._ok(f)
+        if p == "/api/engine":
+            def f():
+                mode = str(d.get("mode", "auto"))
+                ARENA.engine_mode = mode if mode in ("auto", "katago", "builtin") else "auto"
+                return ARENA.state()
+            return self._ok(f)
+        if p == "/api/resign":
+            def f():
+                ARENA.resigned = "B" if ARENA.human == BLACK else "W"
+                return ARENA.state()
+            return self._ok(f)
+        return self._send(404, {"error": "not found"})
+
+
+def main():
+    port = int(os.environ.get("GO_PORT", CFG["port"]))
+    url = f"http://127.0.0.1:{port}/"
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print("=" * 62)
+    print("  两人围棋 · AlphaZero 对弈台")
+    print(f"  端口 {port}  {url}")
+    print(f"  引擎 {ARENA.engine_info()['label']}  |  KataGo: {ARENA.katago_reason}")
+    print("  关闭本窗口即停止服务")
+    print("=" * 62, flush=True)
+    # 铁律：服务起来就主动把网页打开，不等用户催
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if ARENA.katago:
+            ARENA.katago.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,637 @@
+# -*- coding: utf-8 -*-
+"""两人围棋 · 自检套件（规则 / 网络 / MCTS / 导师 / KataGo 桥接 / 少儿训练 / 让子棋）
+
+运行： "D:\\Program Files\\Python312\\python.exe" tests/test_all.py
+"""
+from __future__ import annotations
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+import tempfile
+from engine import (GoBoard, BLACK, WHITE, EMPTY, IllegalMove, Net, MCTS,
+                    Mentor, BuiltinEngine, KataGoBridge, features,
+                    handicap_points, handicap_allowed, MAX_HANDICAP, star_points)
+import kids_gen
+import kids_curriculum as KC
+import kids as KIDS_MOD
+
+PASS = []
+
+
+def ok(name, cond, extra=""):
+    status = "PASS" if cond else "FAIL"
+    PASS.append((name, bool(cond)))
+    print(f"  [{status}] {name}" + (f"  {extra}" if extra else ""))
+
+
+def test_rules():
+    print("\n== 1. 规则引擎 ==")
+    b = GoBoard(9, komi=0.5)
+    ok("空枰 9 路合法点 = 82（81 点 + pass）", len(b.legal_moves()) == 82)
+
+    b.stones[b.xy_to_idx(1, 0)] = WHITE
+    b.stones[b.xy_to_idx(0, 0)] = BLACK
+    b.stones[b.xy_to_idx(2, 0)] = BLACK
+    b.to_play = BLACK
+    caps = b.play(b.xy_to_idx(1, 1))
+    ok("提子：白 1 子被提", caps == 1 and b.stones[b.xy_to_idx(1, 0)] == EMPTY, f"caps={caps}")
+    ok("提子计数", b.captures[BLACK] == 1)
+
+    c = GoBoard(9, 0.5)
+    c.stones[c.xy_to_idx(1, 0)] = BLACK
+    c.stones[c.xy_to_idx(0, 1)] = BLACK
+    c.to_play = WHITE
+    ok("自杀禁着：无气点非法", not c.is_legal(c.xy_to_idx(0, 0)))
+
+    d = GoBoard(9, 0.5)
+    d.ko = d.xy_to_idx(3, 3)
+    ok("简单劫：ko 点非法", not d.is_legal(d.xy_to_idx(3, 3)))
+
+    e = GoBoard(9, 0.5)
+    bb, ww, lead = e.score()
+    ok("空枰数子贴目生效", abs(lead + 0.5) < 1e-6, f"lead={lead}")
+
+    f = GoBoard(19, 7.5)
+    bad = [i for i in range(19 * 19) if f.gtp_to_idx(f.idx_to_gtp(i)) != i]
+    ok("19 路 GTP 坐标 361 点往返一致", not bad, f"bad={len(bad)}")
+    ok("pass 坐标", f.idx_to_gtp(f.pass_index) == "pass" and f.gtp_to_idx("pass") == f.pass_index)
+
+    g = GoBoard(9, 0.5)
+    g.play(g.pass_index)
+    g.play(g.pass_index)
+    ok("双方连续停一手 → 终局", g.is_over())
+
+    h = GoBoard(9, 0.5)
+    h.play(h.xy_to_idx(4, 4))
+    ok("落子后轮转 + 历史", h.to_play == WHITE and len(h.history) == 1)
+    try:
+        h.play(h.xy_to_idx(4, 4))
+        ok("已有子处重复落子被拒", False)
+    except IllegalMove:
+        ok("已有子处重复落子被拒", True)
+
+
+def test_features_net():
+    print("\n== 2. 特征 / 网络 ==")
+    b = GoBoard(9, 0.5)
+    p = features.heuristic_policy(b)
+    ok("启发式先验长度 = 82", len(p) == 82)
+    ok("先验归一化", abs(sum(p) - 1.0) < 1e-6, f"sum={sum(p):.6f}")
+    v, lead, own = features.evaluate(b)
+    ok("价值 ∈[-1,1]", -1.0 <= v <= 1.0, f"v={v:.3f}")
+    ok("ownership 长度 = 81", len(own) == 81)
+    ok("空枰黑方胜率 < 50%（贴目）", features.winrate_of(b, BLACK) < 0.5)
+
+    net = Net(n=9)
+    pp, vv, ll, oo = net.predict(b)
+    ok("Net.predict 输出合法概率", len(pp) == 82 and abs(sum(pp) - 1.0) < 1e-6)
+    ok("Net.describe 有引擎标签", bool(net.describe()["label"]))
+    b2 = GoBoard(9, 0.5)
+    b2.stones[b2.xy_to_idx(4, 4)] = BLACK
+    pp2, _, _, _ = net.predict(b2)
+    ok("已有子处先验为 0（legal mask）", pp2[b2.xy_to_idx(4, 4)] == 0.0)
+
+
+def test_mcts():
+    print("\n== 3. AlphaZero PUCT MCTS ==")
+    net = Net(n=9)
+    m = MCTS(net)
+    b = GoBoard(9, 0.5)
+    t = time.time()
+    root = m.search(b, visits=30)
+    ok("根节点访问数 = 30", root.N == 30, f"N={root.N}")
+    ok("所有合法点都建了子节点", len(root.children) == 82)
+    wr = MCTS.root_winrate(root)
+    ok("根胜率 ∈[0,1]", 0.0 <= wr <= 1.0, f"wr={wr:.3f}")
+    pi = MCTS.pi(root)
+    ok("π 归一化", abs(sum(pi) - 1.0) < 1e-6)
+    mv = m.choose(root, 0.0, 1)
+    ok("贪心选点是合法点", mv in b.legal_moves())
+    pv = MCTS.pv_from(root, 4)
+    ok("PV 可提取", len(pv) >= 1, f"pv={pv[:4]}")
+    print(f"  （30 次模拟耗时 {time.time() - t:.2f}s）")
+
+
+def test_mentor_builtin():
+    print("\n== 4. 导师（内置引擎）==")
+    net = Net(n=9)
+    eng = BuiltinEngine(net)
+    b = GoBoard(9, 0.5)
+    b.play(b.xy_to_idx(4, 4))
+    b.play(b.xy_to_idx(2, 2))
+    mentor = Mentor(b, eng)
+    t = time.time()
+    out = mentor.analyze(visits=40, top_k=3, pv_len=3)
+    ok("返回 builtin 引擎标识", out["engine"] == "builtin")
+    ok("候选数 = 3（1 首选 + 2 奇兵）", len(out["candidates"]) == 3, f"n={len(out['candidates'])}")
+    c0 = out["candidates"][0]
+    ok("候选含『若下此棋胜率』", 0.0 <= c0["winrate"] <= 1.0, f"wr={c0['winrate']:.3f}")
+    ok("候选含 delta", isinstance(c0["delta"], float))
+    ok("候选含 3 步 PV", len(c0["pvGtp"]) >= 3, f"pv={c0['pvGtp']}")
+    ok("候选含中文理由", len(c0["reasons"]) >= 3, f"n={len(c0['reasons'])}")
+    ok("主推 3 步说明", len(out["threeSteps"]) == 3)
+    ok("summary 非空", len(out["summary"]) > 20)
+    ok("热力点非空", len(out["heat"]) > 0)
+    ok("胜率口径统一（delta = winrate - root)",
+       abs(c0["delta"] - (c0["winrate"] - out["root"]["winrate"])) < 1e-6)
+    print(f"  （40 次模拟 + 导师耗时 {time.time() - t:.2f}s）")
+    print(f"  摘要：{out['summary'][:90]}…")
+
+
+def test_katago():
+    print("\n== 5. KataGo SOTA 引擎（可选）==")
+    k = KataGoBridge()
+    if not k.available():
+        ok("KataGo 不可用，跳过（内置引擎仍可用）", True, k.reason)
+        return
+    ok("KataGo 进程已启动", True, k.version)
+    b = GoBoard(19, 7.5)
+    b.play(b.gtp_to_idx("Q4"))
+    t = time.time()
+    raw = k.analyze(b, visits=40, pv_len=3)
+    ok("返回 katago 标识", raw["engine"] == "katago")
+    ok("rootInfo 有胜率/目差/访问数",
+       0 <= raw["root"]["winrate"] <= 1 and raw["root"]["visits"] > 0,
+       f"wr={raw['root']['winrate']:.3f} visits={raw['root']['visits']}")
+    ok("moveInfos 非空且带 PV", len(raw["moves"]) > 0 and len(raw["moves"][0]["pv"]) >= 1,
+       f"n={len(raw['moves'])}")
+    ok("ownership 长度 = 361", len(raw["ownership"]) == 361)
+    out = Mentor(b.clone(), k).analyze(visits=40, top_k=3, pv_len=3)
+    ok("导师能消费 KataGo 数据", out["engine"] == "katago" and len(out["candidates"]) == 3,
+       f"n={len(out['candidates'])}")
+    ok("KataGo 候选含中文理由", len(out["candidates"][0]["reasons"]) >= 3)
+    print(f"  （KataGo 40 visits 耗时 {time.time() - t:.2f}s）")
+    k.close()
+
+
+# ---------------------------------------------------------------- 5.5 奇兵候选 / 落子预判
+def test_pick_surprise():
+    print("\n== 5.5 候选挑选：3 个 · 出奇制胜（奇兵） · 落子胜率预判 ==")
+    from engine.mentor import pick_candidates
+    # 5.5.1 冷门高胜率 → 奇兵；高先验普通点让位；差距过大的次品绝不入选
+    b = GoBoard(9, 0.5)
+
+    def mk(gtp, wr, prior, visits, order):
+        return {"move": b.gtp_to_idx(gtp), "gtp": gtp, "winrate": wr, "prior": prior,
+                "visits": visits, "order": order, "scoreLead": 0.0, "pv": []}
+
+    mv = [mk("E5", 0.550, 0.40, 100, 0), mk("D5", 0.549, 0.30, 90, 1),
+          mk("C3", 0.540, 0.002, 4, 9), mk("F6", 0.539, 0.003, 3, 10),
+          mk("A1", 0.400, 0.0001, 1, 40)]
+    picked = pick_candidates(b, mv, k=3)
+    ok("恰好 3 个：首选为胜率最高（非奇兵）",
+       len(picked) == 3 and picked[0]["gtp"] == "E5" and picked[0]["pick"] == "best")
+    ok("其余 2 个为低先验奇兵（不是高先验的 D5，更不是 40% 的 A1）",
+       sorted(m["gtp"] for m in picked[1:]) == ["C3", "F6"]
+       and all(m["pick"] == "surprise" for m in picked[1:])
+       and all(m["winrate"] >= 0.53 for m in picked),
+       f"{[(m['gtp'], m['pick'], m['surprise']) for m in picked]}")
+    ok("奇兵附 surprise 分值，且冷门比热门高", all("surprise" in m for m in picked[1:])
+       and all(m["surprise"] > 0.3 for m in picked[1:]))
+
+    # 5.5.2 同等冷门下，带战术手段（提子）的奇兵排在前面
+    b2 = GoBoard(9, 0.5)
+    b2.stones[b2.gtp_to_idx("A9")] = WHITE
+    b2.stones[b2.gtp_to_idx("B9")] = BLACK
+    b2.stones[b2.gtp_to_idx("B8")] = BLACK          # 白 A9 只剩 A8 一气
+    mv2 = [{"move": b2.gtp_to_idx("E5"), "gtp": "E5", "winrate": 0.55, "prior": 0.40, "visits": 50, "order": 0, "pv": []},
+           {"move": b2.gtp_to_idx("F6"), "gtp": "F6", "winrate": 0.545, "prior": 0.002, "visits": 3, "order": 8, "pv": []},
+           {"move": b2.gtp_to_idx("A8"), "gtp": "A8", "winrate": 0.545, "prior": 0.002, "visits": 3, "order": 9, "pv": []},
+           {"move": b2.gtp_to_idx("F2"), "gtp": "F2", "winrate": 0.544, "prior": 0.002, "visits": 3, "order": 10, "pv": []}]
+    pk2 = pick_candidates(b2, mv2, k=3)
+    ok("同等冷门下：提子奇兵 A8 排在纯冷门点之前（第 2 位）",
+       len(pk2) == 3 and pk2[1]["gtp"] == "A8" and pk2[1]["pick"] == "surprise",
+       f"{[m['gtp'] for m in pk2]}")
+    ok("pick_candidates 输出字段干净（无下划线内部键）",
+       all(not any(k.startswith("_") for k in m) for m in pk2))
+
+    # 5.5.3 真实导师输出：3 个候选都有 pick 标记，奇兵带「奇兵」标签 + 理由
+    net = Net(n=9)
+    bb = GoBoard(9, 0.5)
+    out = Mentor(bb, BuiltinEngine(net)).analyze(visits=30, top_k=3, pv_len=3)
+    sur = [c for c in out["candidates"] if c.get("pick") == "surprise"]
+    ok("导师 9 路输出：3 候选，含奇兵标签与「出奇制胜」理由",
+       len(out["candidates"]) == 3
+       and all("奇兵" in c["tags"] for c in sur)
+       and all(any(r["kind"] == "surprise" and "出奇制胜" in r["text"] for r in c["reasons"]) for c in sur),
+       f"n={len(out['candidates'])} sur={len(sur)}")
+    ok("首选候选仍为胜率最高者", out["candidates"][0]["winrate"] >= out["candidates"][1]["winrate"]
+       and out["candidates"][0].get("pick") == "best")
+
+    # 5.5.4 Arena.predict：只读预判 / 不落子 / 非法点 / 占用点 / 缓存
+    import app as APP
+    arena = APP.ARENA
+    saved = (arena.board.clone(), arena.engine_mode, arena.depth, arena.human, arena.stones_handicap)
+    try:
+        arena.engine_mode = "builtin"
+        arena.new_game(size=9, komi=6.5, human="B", handicap=0)
+        before = bytes(arena.board.stones)
+        r1 = arena.predict(4, 4)
+        ok("predict 返回合法点胜率 ∈[0,1] 且不改棋盘",
+           r1.get("ok") and 0.0 <= r1.get("winrate", -1) <= 1.0 and bytes(arena.board.stones) == before
+           and r1.get("move") == arena.board.xy_to_idx(4, 4) and r1.get("engine") == "builtin",
+           str({k: r1.get(k) for k in ("ok", "winrate", "move", "gtp", "engine", "error")}))
+        r2 = arena.predict(4, 4)
+        ok("同局面同落点命中缓存", r2.get("ok") and r2.get("cached") is True
+           and r2.get("winrate") == r1.get("winrate"))
+        occ = arena.predict(9, 9)
+        ok("越界坐标被拒", occ.get("ok") is False)
+        # 占用的点
+        b3 = GoBoard(9, 0.5)
+        b3.stones[b3.gtp_to_idx("E5")] = BLACK
+        # 用合法落子后的棋盘验证 occupied 分支
+        arena.board = b3
+        arena.board.to_play = WHITE
+        ro = arena.predict(4, 4)
+        ok("已有子的点返回 occupied（不给胜率）", ro.get("ok") and ro.get("occupied") is True
+           and "winrate" not in ro)
+        # 禁入点：白子被黑四面包围，白落中心 = 自杀
+        b4 = GoBoard(9, 0.5)
+        b4.stones[b4.gtp_to_idx("E5")] = EMPTY
+        for g in ("D5", "F5", "E4", "E6"):
+            b4.stones[b4.gtp_to_idx(g)] = BLACK
+        b4.to_play = WHITE
+        arena.board = b4
+        ri = arena.predict(4, 4)
+        ok("禁入点返回 illegal + 原因（不请求引擎）",
+           ri.get("ok") and ri.get("illegal") is True and "禁入点" in ri.get("reason", ""),
+           str(ri.get("reason")))
+    finally:
+        arena.board, arena.engine_mode, arena.depth, arena.human, arena.stones_handicap = saved
+
+
+# ---------------------------------------------------------------- 6. 少儿训练
+def _kids_solve(tr):
+    """按当前题型的正解作答（测试内部用：直接读当前题对象）"""
+    cur = tr.session["current"]
+    kind = cur["kind"]
+    if kind == "gen":
+        prob = cur["problem"]
+        if prob["type"] == "count_liberties":
+            return tr.answer({"choice": prob["answer"]})
+        sol = prob.get("solution")
+        if sol is None:
+            sol = prob["answer_set"][0]
+        return tr.answer({"move": sol})
+    if kind == "curated":
+        pt = cur["lines"][cur["active"][0]][cur["step"]]
+        return tr.answer({"move": pt})
+    if kind == "quiz":
+        idx = next(i for i, o in enumerate(cur["shuffled"]) if o["ok"])
+        return tr.answer({"choice": idx})
+    if kind == "action":
+        return tr.answer({})
+    raise AssertionError("未知题型 " + kind)
+
+
+def _kids_wrong_move(prob):
+    """找一个合法但不是正解的着点（生成题）"""
+    b = prob["board"]
+    if prob["type"] == "count_liberties":
+        return None
+    ans = kids_gen.moves_matching(b, prob["check"], prob.get("target"))
+    for m in range(b.pass_index):
+        if b.stones[m] == EMPTY and b.is_legal(m) and m not in ans:
+            return m
+    return None
+
+
+def test_kids():
+    print("\n== 6. 少儿训练（生成题 / 固定题 / 课程 / 星级 / 持久化）==")
+    # 6.1 五类生成器：每类 60 个随机种子，动态判定自洽
+    n_total, bad = 0, []
+    kc = 0
+    for kind in ("count_liberties", "capture", "escape", "double_atari", "connect"):
+        for seed in range(1, 61):
+            prob = kids_gen.generate(kind, seed)
+            n_total += 1
+            pub = kids_gen.public_problem(prob)
+            if any(k in pub for k in ("answer", "solution", "answer_set", "libs", "group")):
+                bad.append((kind, seed, "public 泄露答案"))
+            if pub["toPlay"] != "B" or pub["kidColor"] != "B" or len(pub["stones"]) != 81:
+                bad.append((kind, seed, "public 结构错"))
+            if kind == "count_liberties":
+                libs = len(prob["libs"])
+                if not (2 <= libs <= 5) or prob["answer"] != libs or prob["options"] != [1, 2, 3, 4, 5, 6]:
+                    bad.append((kind, seed, f"气数={libs} answer={prob['answer']}"))
+                if len(set(prob["libs"])) != libs or prob["libs"] != sorted(prob["libs"]):
+                    bad.append((kind, seed, "libs 重复/未排序"))
+                b = prob["board"]
+                if any(b.stones[p] != EMPTY for p in prob["libs"]):
+                    bad.append((kind, seed, "气不是空点"))
+                if any(b.stones[p] != WHITE for p in prob["group"]):
+                    bad.append((kind, seed, "group 非白子"))
+                kc += 1
+                continue
+            b = prob["board"]
+            ans = sorted(prob["answer_set"])
+            if not ans or any(not (0 <= m < 81) or b.stones[m] != EMPTY or not b.is_legal(m) for m in ans):
+                bad.append((kind, seed, "answer_set 非法"))
+            if prob["solution"] not in ans:
+                bad.append((kind, seed, "solution 不在 answer_set"))
+            if ans != sorted(kids_gen.moves_matching(b, prob["check"], prob.get("target"))):
+                bad.append((kind, seed, "answer_set 与 moves_matching 不一致"))
+            if not kids_gen.check_move(prob, prob["solution"]):
+                bad.append((kind, seed, "check_move(solution) False"))
+            for m in ans:
+                if not kids_gen.check_move(prob, m):
+                    bad.append((kind, seed, f"check_move 漏判等价解 {m}"))
+            w = _kids_wrong_move(prob)
+            if w is not None and kids_gen.check_move(prob, w):
+                bad.append((kind, seed, "非正解被判对"))
+            if kind in ("capture", "escape", "double_atari", "connect") and not KIDS_MOD._wrong_gen(prob, w if w is not None else 0):
+                bad.append((kind, seed, "错着无反馈"))
+    ok("五类生成器 ×60 题：合法 / 判定自洽 / public 不泄露答案", not bad, f"共 {n_total} 题，问题 {bad[:3]}")
+
+    # 6.2 固定手筋/死活题：每条线路逐步合法；倒扑 / 接不归 末手提净白棋
+    badp = []
+    for pid, pz in KC.PUZZLES.items():
+        b0 = KC.parse_diagram(pz["diagram"])
+        if len(b0.stones) != 81:
+            badp.append((pid, "diagram 尺寸"))
+        for ln in pz["lines"]:
+            b = b0.clone()
+            kid = pz.get("kidColor", "B")
+            b.to_play = BLACK if kid == "B" else WHITE
+            w0 = sum(1 for x in b.stones if x == WHITE)
+            for m in ln:
+                idx = b.gtp_to_idx(m)
+                if not (0 <= idx < b.pass_index) or b.stones[idx] != EMPTY or not b.is_legal(idx):
+                    badp.append((pid, "非法着点", m, ln))
+                    break
+                b.play(idx)
+            w1 = sum(1 for x in b.stones if x == WHITE)
+            if pz["type"] in ("snapback", "connect_die"):
+                if w1 != 0 or w0 <= 0:
+                    badp.append((pid, "末手未提净", w0, w1))
+            if pz["type"] in ("life", "life_live"):
+                if w1 < w0:
+                    badp.append((pid, "做活题把自己走死了", w0, w1))
+    ok("固定题 5 道：线路逐步合法 + 倒扑/接不归末手提净 + 做活不被提", not badp, f"问题 {badp[:3]}")
+
+    # 6.3 全课程自动通关（37 题全对、无提示 → 每题 3★）
+    with tempfile.TemporaryDirectory() as td:
+        dpath = os.path.join(td, "kids_progress.json")
+        tr = KIDS_MOD.KidsTrainer(data_path=dpath)
+        total = 0
+        badr = []
+        for lv in KC.LEVELS:
+            for ls in lv["lessons"]:
+                r = tr.start_lesson(ls["id"])
+                if not r.get("ok"):
+                    badr.append((ls["id"], "start", r))
+                    continue
+                guard = 0
+                while guard < 20:
+                    guard += 1
+                    r = _kids_solve(tr)
+                    g2 = 0
+                    while r.get("ok") and r.get("correct") and not r.get("solved") and g2 < 8:
+                        g2 += 1
+                        r = _kids_solve(tr)      # 多步手筋：继续下一手
+                    if not (r.get("ok") and r.get("solved")):
+                        badr.append((ls["id"], "solve", r.get("error"), r.get("feedback")))
+                        break
+                    if r.get("starsEarned") != 3:
+                        badr.append((ls["id"], "stars", r.get("starsEarned")))
+                    total += 1
+                    nx = tr.next_item()
+                    if not nx.get("ok"):
+                        badr.append((ls["id"], "next", nx))
+                        break
+                    if nx.get("finished"):
+                        break
+        cur = tr.curriculum()
+        pf = cur["profile"]
+        ok("全课程自动通关：14 课 37 题全对", total == 37 and cur["passed"] == 37 and cur["totalItems"] == 37 and not badr,
+           f"total={total} passed={cur['passed']}/{cur['totalItems']} bad={badr[:3]}")
+        ok("满分 111★ → 1 级 · 小高手；14/14 课完成；6 项成就全解锁",
+           pf["stars"] == 111 and pf["title"] == "1 级 · 小高手" and pf["doneLessons"] == 14
+           and all(lv["done"] for lv in cur["levels"]) and all(a["got"] for a in cur["achievements"]),
+           f"stars={pf['stars']} title={pf['title']} done={pf['doneLessons']}/14 ach={sum(1 for a in cur['achievements'] if a['got'])}/6")
+        ok("进度已落盘（kids_progress.json 存在且可重载）",
+           os.path.isfile(dpath) and KIDS_MOD.KidsTrainer(data_path=dpath).curriculum()["passed"] == 37
+           and KIDS_MOD.KidsTrainer(data_path=dpath).progress["totals"]["stars"] == 111)
+
+        # 6.4 星级规则（提示 -1★ / 看答案 1★ / 最多错 1 次不扣星）
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "stars.json"))
+        tr.start_lesson("l1-3")              # 逃子 ×3 生成题
+        r1 = tr.hint()
+        ok("提示 L1：仅文字、无点", r1["ok"] and r1["level"] == 1 and r1["point"] is None and r1["starsIfSolve"] == 2)
+        r2 = tr.hint()
+        cur = tr.session["current"]
+        ok("提示 L2：点出位置 + 现在做对得 1★", r2["level"] == 2 and r2["point"] is not None and r2["starsIfSolve"] == 1,
+           f"point={r2['point']}")
+        ra = tr.answer({"move": cur["problem"]["solution"]})
+        ok("用 2 次提示后做对 = 1★", ra["ok"] and ra["solved"] and ra["starsEarned"] == 1 and len(ra["marks"]) >= 1,
+           f"stars={ra['starsEarned']}")
+
+        tr.next_item()
+        cur = tr.session["current"]
+        w = _kids_wrong_move(cur["problem"])
+        rw = tr.answer({"move": w})
+        ok("错一次：判错 + 红 ✕ 标记 + 儿童化反馈", rw["ok"] and not rw["correct"] and not rw["solved"]
+           and any(m["kind"] == "bad" for m in rw["marks"]) and len(rw["feedback"]) >= 6, rw["feedback"][:40])
+        rc = tr.answer({"move": cur["problem"]["solution"]})
+        ok("错 1 次后做对仍 3★（不提示）", rc["starsEarned"] == 3, f"stars={rc['starsEarned']}")
+
+        tr.next_item()
+        cur = tr.session["current"]
+        tr.answer({"move": _kids_wrong_move(cur["problem"])})
+        # 同一个错点再点一次：再错一次
+        rw2 = tr.answer({"move": _kids_wrong_move(cur["problem"])})
+        rc2 = tr.answer({"move": cur["problem"]["solution"]})
+        ok("错 2 次后做对 = 2★", rc2["starsEarned"] == 2, f"stars={rc2['starsEarned']}")
+
+        tr.next_item()
+        ok("l1-3 三题完成 → 本课完成", tr.next_item().get("finished") and
+           tr.progress["lessons"]["l1-3"]["completed"] and tr.progress["lessons"]["l1-3"]["stars"] == 1 + 3 + 2,
+           f"stars={tr.progress['lessons']['l1-3']['stars']}")
+
+        # 看答案 = 1★（选择题）；看答案后在下一题仍可正常 3★
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "reveal.json"))
+        tr.start_lesson("l4-3")
+        rv = tr.reveal()
+        ok("选择题看答案：+1★ / 高亮正确选项 / 附解释 / revealed",
+           rv.get("ok") and rv.get("solved") and rv.get("starsEarned") == 1 and rv.get("revealed") is True
+           and isinstance(rv.get("answerIndex"), int) and len(rv.get("explain", "")) >= 8,
+           f"idx={rv.get('answerIndex')} stars={rv.get('starsEarned')}")
+        nx = tr.next_item()
+        r = _kids_solve(tr)
+        ok("看答案后下一题独立计星（3★）", nx.get("ok") and r.get("starsEarned") == 3)
+
+        # 固定手筋题：看答案给提示点 + 多步自动应手 + 错着扣星
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "curated.json"))
+        tr.start_lesson("l3-1")              # 倒扑（3 步）+ 选择题
+        cur = tr.session["current"]
+        wrong = next(m for m in range(81)
+                     if cur["board"].stones[m] == EMPTY and cur["board"].is_legal(m)
+                     and all(ln[0] != m for ln in cur["lines"]))
+        rw = tr.answer({"move": wrong})
+        ok("手筋题错着：判错 + 提示目标", rw["ok"] and not rw["correct"] and "目标" in rw["feedback"])
+        rv = tr.reveal()
+        ok("手筋题看答案：+1★ + 给提示点 + 解释", rv.get("solved") and rv.get("starsEarned") == 1 and rv.get("revealed") is True
+           and any(m["kind"] == "hint" for m in rv.get("marks", [])) and len(rv.get("explain", "")) >= 8)
+        nx = tr.next_item()
+        ok("看答案后跳到第 2 题（选择题）", nx.get("ok") and nx["problem"]["type"] == "quiz" and nx["session"]["pos"] == 1)
+
+        # 多步手筋：只对第一手 → 未完成、自动替对手应手；第 2 手才提净
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "step.json"))
+        tr.start_lesson("l3-1")
+        cur = tr.session["current"]
+        r1 = tr.answer({"move": cur["lines"][0][0]})
+        ok("倒扑第 1 手（送吃）：正确但未完成，对手自动提子",
+           r1["ok"] and r1["correct"] and not r1["solved"] and len(r1.get("replies", [])) == 1
+           and r1["state"]["toPlay"] == "B" and any(m["kind"] == "good" for m in r1["marks"]),
+           f"replies={r1.get('replies')}")
+        cur = tr.session["current"]
+        r2 = tr.answer({"move": cur["lines"][0][cur["step"]]})
+        ok("倒扑第 3 手：完成 + 提净白棋 + 3★",
+           r2["ok"] and r2["solved"] and r2["starsEarned"] == 3 and r2["state"]["stones"].count(WHITE) == 0,
+           f"white={r2['state']['stones'].count(WHITE)} stars={r2['starsEarned']}")
+
+        # 非法落子（已有子处）：判非法、不计错、不影响 3★
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "illegal.json"))
+        tr.start_lesson("l1-2")              # 提子 ×3
+        cur = tr.session["current"]
+        occ = next(i for i, v in enumerate(cur["problem"]["board"].stones) if v == WHITE)
+        w_before = cur["problem"]["board"].stones.count(WHITE)
+        rill = tr.answer({"move": occ})
+        ok("已有子处落子：判非法、儿童化说明、不计错",
+           rill["ok"] and not rill["correct"] and rill.get("illegal") is True and "已经有棋子" in rill["feedback"])
+        rc = tr.answer({"move": cur["problem"]["solution"]})
+        ok("非法尝试不扣星：随后做对 3★ + 棋盘真的提子",
+           rc["starsEarned"] == 3 and rc["state"]["stones"].count(WHITE) < w_before,
+           f"stars={rc['starsEarned']}")
+
+        # 未开课 / 未知课程 / 非法参数
+        tr = KIDS_MOD.KidsTrainer(data_path=os.path.join(td, "err.json"))
+        ok("未选课作答 / 未知课程 / 未知接口均优雅报错",
+           tr.answer({"choice": 1}).get("ok") is False and tr.reveal().get("ok") is False
+           and tr.start_lesson("nope").get("ok") is False
+           and tr.handle("/api/kids/xxx", {}).get("ok") is False)
+        # 计数题提示文本带答案；reset 清空
+        tr.start_lesson("l1-1")
+        tr.hint(); h2 = tr.hint()
+        ok("数气题提示 L2 文字给出气数", "答案是" in h2["text"] and h2["starsIfSolve"] == 1, h2["text"][:30])
+        rs = tr.answer({"choice": tr.session["current"]["problem"]["answer"]})
+        ok("数气题答对：标出每口气序号 + 圈出棋块",
+           rs["solved"] and rs["starsEarned"] == 1
+           and sum(1 for m in rs["marks"] if m["kind"] == "lib") == tr.session["current"]["problem"]["answer"]
+           and any(m["kind"] == "ring" for m in rs["marks"]))
+        rr = tr.reset()
+        ok("reset 清空进度", rr.get("ok") and rr["profile"]["stars"] == 0 and rr["passed"] == 0)
+
+
+# ---------------------------------------------------------------- 7. 让子棋
+def test_handicap():
+    print("\n== 7. 让子棋（标准摆法 / 快照 / KataGo initialStones）==")
+    ok("可让子数：9 路 0,2..5；13/19 路 0,2..9",
+       handicap_allowed(9) == [0, 2, 3, 4, 5] and handicap_allowed(13) == [0] + list(range(2, 10))
+       and handicap_allowed(19) == [0] + list(range(2, 10)) and MAX_HANDICAP == {5: 0, 7: 5, 9: 5, 13: 9, 19: 9})
+    # 多路数棋盘（含儿童 5 / 7 路）
+    ok("5/7/9/13/19 路均可建盘，星位正确",
+       all(GoBoard(n).n == n and len(GoBoard(n).stones) == n * n for n in (5, 7, 9, 13, 19))
+       and star_points(5) == [2] and star_points(7) == [2, 4] and star_points(9) == [2, 4, 6]
+       and star_points(13) == [3, 6, 9] and star_points(19) == [3, 9, 15])
+    ok("7 路让 0,2..5；5 路只让 0（摆点唯一且合法）",
+       handicap_allowed(7) == [0, 2, 3, 4, 5] and handicap_allowed(5) == [0]
+       and len(set(handicap_points(7, 5))) == 5 and all(0 <= p < 49 for p in handicap_points(7, 5))
+       and len(handicap_points(7, 3)) == 3 and handicap_points(5, 0) == [])
+    ok("9 路 2 子 = 右上 + 左下（G7, C3）", handicap_points(9, 2) == [
+        GoBoard(9).gtp_to_idx("G7"), GoBoard(9).gtp_to_idx("C3")])
+    b5 = sorted(GoBoard(9).idx_to_gtp(p) for p in handicap_points(9, 5))
+    ok("9 路 5 子 = 四角星 + 天元", b5 == sorted(["G7", "C3", "C7", "G3", "E5"]), str(b5))
+    b9 = sorted(GoBoard(19).idx_to_gtp(p) for p in handicap_points(19, 9))
+    ok("19 路 9 子 = 四角 + 四边星 + 天元",
+       b9 == sorted(["Q16", "D4", "D16", "Q4", "Q10", "D10", "K16", "K4", "K10"]), str(b9))
+    bad = []
+    for n in (9, 13, 19):
+        for c in handicap_allowed(n)[1:]:
+            pts = handicap_points(n, c)
+            if len(pts) != c or len(set(pts)) != c or len(handicap_points(n, 0)) != 0:
+                bad.append((n, c, "数量"))
+            if any(not (0 <= p < n * n) for p in pts):
+                bad.append((n, c, "越界"))
+    ok("各让子数摆点数量正确且互不重复", not bad, str(bad[:3]))
+
+    b = GoBoard(9, 6.5)
+    b.place_handicap(handicap_points(9, 2))
+    snap = b.snapshot()
+    ok("摆好让子后：轮到白棋 / 黑 2 子 / lastMove 有值",
+       b.to_play == WHITE and snap["toPlay"] == "W" and list(b.stones).count(BLACK) == 2 and b.last_move >= 0
+       and len(b.history) == 0 and b.move_no == 0)
+    ok("快照 handicapStones = [G7, C3]", snap["handicapStones"] == ["G7", "C3"], str(snap["handicapStones"]))
+    ok("KataGo initialStones = [[B,G7],[B,C3]]", b.katago_initial() == [["B", "G7"], ["B", "C3"]])
+    c = b.clone()
+    ok("clone 保留让子信息", c.handicap_stones == b.handicap_stones and c.katago_initial() == b.katago_initial()
+       and c.snapshot()["handicapStones"] == ["G7", "C3"])
+    ops = [x for x in b.legal_moves() if x != b.pass_index]
+    ok("摆好让子后白棋可正常落子（白 1 手）", len(ops) == 81 - 2)
+    b.play(ops[0])
+    ok("白先第 1 手后轮到黑棋", b.to_play == BLACK and len(b.history) == 1)
+    try:
+        GoBoard(9).place_handicap([0, 0])
+        ok("重复让子点被拒", False)
+    except ValueError:
+        ok("重复让子点被拒", True)
+
+
+def test_schedule_and_gpu():
+    print("\n== 8. 调度函数（温度 / KL / 访问数退火）与 GPU 探测 ==")
+    import selfplay as SP
+    from engine import compute
+    vs = [SP.anneal(32, 160, p, "cosine") for p in (0.0, 0.5, 1.0)]
+    ok("访问数退火 cosine：32→96→160 单调", abs(vs[0] - 32) < 1e-6 and abs(vs[1] - 96) < 1e-6
+       and abs(vs[2] - 160) < 1e-6, str([round(x, 1) for x in vs]))
+    ok("KL 目标线性退火 0.35→0.12", abs(SP.anneal(0.35, 0.12, 0.5, "linear") - 0.235) < 1e-6)
+    temps = [SP.move_temperature(m, 1.0, 0.05, 8, 0.9) for m in (0, 3, 7, 8, 20)]
+    ok("落子温度前 8 手指数退火、之后固定 0.05",
+       temps[0] == 1.0 and temps[1] < 1.0 and temps[1] > 0.05 and temps[3] == 0.05 and temps[4] == 0.05,
+       str([round(t, 3) for t in temps]))
+    ok("KL(P‖P)=0，KL(偏斜‖均匀)>0", SP.kl_div([0.5, 0.5], [0.5, 0.5]) < 1e-9
+       and SP.kl_div([0.9, 0.1], [0.5, 0.5]) > 0.3)
+    c = SP.KLController(eps=0.18, eps_min=0.03, eps_max=0.40, gain=0.35)
+    up = c.update(0.35, 0.05)
+    dn = c.update(0.0, 0.30)
+    lo = c.update(0.0, 5.0)
+    ok("KL 控制器：偏低加噪 / 偏高减噪 / 夹在 [min,max]",
+       up > 0.18 and dn < up and abs(lo - 0.03) < 1e-9, f"up={up:.3f} dn={dn:.3f} lo={lo:.3f}")
+    gi = compute.detect_gpu()
+    ok("GPU 探测返回完整字段（失败安全回落到 CPU）",
+       all(k in gi for k in ("available", "name", "torch_cuda", "katago_gpu_exe", "backend"))
+       and (gi["available"] or gi["backend"] == "cpu"), str(gi))
+    k = KataGoBridge()
+    ok("KataGo 桥接带 GPU 后端标记（默认 CPU 与旧版一致）", hasattr(k, "gpu_backend"))
+    k.close()
+
+
+def main():
+    print("=" * 66)
+    print("  两人围棋 · 自检套件")
+    print("=" * 66)
+    test_rules()
+    test_features_net()
+    test_mcts()
+    test_mentor_builtin()
+    test_katago()
+    test_pick_surprise()
+    test_kids()
+    test_handicap()
+    test_schedule_and_gpu()
+    good = sum(1 for _, v in PASS if v)
+    print("\n" + "=" * 66)
+    print(f"  结果：{good}/{len(PASS)} 通过")
+    bad = [n for n, v in PASS if not v]
+    if bad:
+        print("  失败项：" + "; ".join(bad))
+    print("=" * 66)
+    return 0 if good == len(PASS) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

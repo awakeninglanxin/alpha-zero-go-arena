@@ -1,0 +1,4 @@
+# 对弈台本体：零第三方依赖，标准库 http.server 即可运行。
+# 下面两项只用于「AlphaZero 自对弈训练」(server/selfplay.py)，不装也能正常对弈/讲解。
+# 本机已装：torch 2.11.0+cpu
+torch>=2.0

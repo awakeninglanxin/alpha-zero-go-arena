@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>两人围棋 · AlphaZero 对弈台</title>
+<link rel="icon" href="data:,">
+<!-- 构建戳：服务端替换 __STAMP__；前端与 /api/state 的 build 比对，服务重启后自动 reload -->
+<meta name="build" content="__STAMP__">
+<link rel="stylesheet" href="style.css?v=__STAMP__">
+</head>
+<body>
+<div class="wrap">
+  <header class="hd">
+    <div class="hd-l">
+      <h1>两人围棋 <span class="tag">AlphaZero · 导师模式</span></h1>
+      <p class="sub" id="subtitle">PUCT 搜索 + 策略/价值网 ｜ 可接 KataGo ｜ 每一步都给你胜率、后续 3 步与理由</p>
+    </div>
+    <div class="hd-r">
+      <div class="turnbox sidebox"><span class="lbl">我执 · 颜色决定先后手</span>
+        <span class="side-switch" id="sideSwitch" role="group" aria-label="选择执黑或执白">
+          <button type="button" class="side-btn" data-side="B" title="执黑：先手落子">⚫ 黑 · 先手</button>
+          <button type="button" class="side-btn" data-side="W" title="执白：后手，AI 执黑先下">⚪ 白 · 后手</button>
+        </span>
+      </div>
+      <div class="turnbox"><span class="lbl">当前回合</span><b id="turnBadge">—</b></div>
+      <div class="turnbox"><span class="lbl">手数</span><b id="plyBadge">0</b></div>
+      <div class="turnbox"><span class="lbl">引擎</span><b id="engineBadge">—</b></div>
+    </div>
+  </header>
+
+  <nav class="tabs" id="mainTabs" aria-label="模式切换">
+    <button class="tab active" type="button" data-tab="duel">⚔ 对弈台</button>
+    <button class="tab" type="button" data-tab="kids">🎓 少儿训练</button>
+    <span class="tab-note" id="tabNote">对弈：AlphaZero 导师陪你下棋，每步给胜率与 3 步变化</span>
+  </nav>
+
+  <main class="main">
+    <!-- ① 棋盘 -->
+    <section class="panel board-panel">
+      <div class="board-host"><svg id="board" class="board-svg" viewBox="0 0 620 620"></svg></div>
+      <div class="board-foot">
+        <div class="statusline" id="statusLine">正在连接…</div>
+
+        <p class="hint" id="hintLine">点击交叉点落子 ｜ 参数在<b>右侧浮窗</b>（按住标题栏可拖动、双击归位） ｜ 点候选表任意一行看该点胜率与三步变化 ｜ 快捷键：R 重新讲解、U 悔棋、P 停一手、1~3 选候选。</p>
+      </div>
+    </section>
+
+    <!-- ② 导师 -->
+    <aside class="panel mentor-panel">
+      <h2>下一步指导 <span class="cnt" id="anBadge">未分析</span></h2>
+
+      <div class="wr-hero">
+        <div class="wr-left">
+          <span class="lbl">当前局面 · <b id="wrWho">黑方</b>胜率</span>
+          <div class="wr-num" id="wrNum">—</div>
+          <div class="wr-bar"><i id="wrBar"></i></div>
+          <div class="opp">对手胜率 <b id="oppWr">—</b> · <span id="deltaHint">Δ 是与当前局面的差</span></div>
+        </div>
+        <div class="wr-right">
+          <div><span class="lbl">预计领先</span><b id="leadNum">—</b></div>
+          <div><span class="lbl">搜索次数</span><b id="visitNum">—</b></div>
+          <div><span class="lbl">阶段 / 手数</span><b id="phaseNum">—</b></div>
+          <div class="vs-ai"><span class="lbl">对 <b id="vsAiLv">—</b> AI 参考胜率</span><b id="vsAiWr">—</b></div>
+        </div>
+      </div>
+
+      <div class="komi-note" id="komiNote" style="display:none"></div>
+      <div class="rec-card" id="recCard">
+        <div class="rec-head"><span class="rec-tag">推荐</span><b id="recMove">—</b><span id="recDelta"></span></div>
+        <p id="recSummary">点击「重新讲解」或落子后自动分析。</p>
+      </div>
+
+      <h3>接下来 3 步 <span class="cnt">主推变化 PV</span></h3>
+      <div class="steps" id="threeSteps"></div>
+
+      <h3>候选着点 · 「若下此棋」的胜率 <span class="cnt" id="candCnt"></span></h3>
+      <div class="table-wrap">
+        <table class="cand-table">
+          <thead><tr><th>#</th><th>着点</th><th>若下胜率</th><th>Δ</th><th>目差</th><th>搜索占比</th><th>标签</th></tr></thead>
+          <tbody id="candBody"><tr><td colspan="7" class="empty">暂无数据</td></tr></tbody>
+        </table>
+      </div>
+
+      <h3>为什么合理 <span class="cnt" id="reasonFor"></span></h3>
+      <div class="reasons" id="reasons"><p class="empty">选中上方任意候选，这里给出可核验的依据。</p></div>
+      <details class="puct-box" id="puctBox" open style="display:none">
+        <summary>PUCT 搜索分解（Q 价值 + U 探索）<span class="cnt" id="puctFor"></span></summary>
+        <div class="puct-formula" id="puctFormula"></div>
+        <div class="puct-body" id="puctBody"></div>
+        <div class="puct-note" id="puctNote"></div>
+      </details>
+
+      <details class="precision" id="precision"><summary>引擎与精度说明（点击展开）</summary><div id="precisionBody"></div></details>
+    </aside>
+
+    <!-- ③ 右侧参数浮窗：fixed 定位，标题栏可拖动 / 双击归位 / 位置记忆 -->
+    <aside class="panel float-panel" id="settingsPanel">
+      <div class="float-head" id="floatHead" title="按住拖动；拖到屏幕最左边自动停靠成左侧栏；双击标题栏归位">
+        <b><span class="grip" aria-hidden="true">⠿</span> ⚙ 对局参数</b>
+        <span class="cnt" id="floatMode">拖动 · 双击归位</span>
+        <button class="float-toggle" id="floatToggle" type="button" title="收起浮窗" aria-label="收起浮窗">—</button>
+      </div>
+      <div class="fgroup">
+        <span class="gtitle">对局设置</span>
+        <label>棋盘 <select id="selSize"></select></label>
+        <label>我执 <select id="selHuman"><option value="B">黑（先手）</option><option value="W">白（后手）</option></select></label>
+        <label>贴目 <select id="selKomi"><option value="7.5">7.5 目</option><option value="6.5">6.5 目</option><option value="0.5">0.5 目</option></select></label>
+        <label>让子 <select id="selHandicap"><option value="0">0（不让子）</option></select></label>
+        <label class="chk"><input type="checkbox" id="chk3d"> 3D 立体棋盘</label>
+        <button id="btnNew" class="btn btn-primary wide">开新局</button>
+      </div>
+      <div class="fgroup">
+        <span class="gtitle">AI 强度 / 讲解</span>
+        <label>难度档 <select id="selDiff"></select></label>
+        <p class="fnote" id="diffDesc">—</p>
+        <div class="hc-title"><span>自动放水</span><b id="hcVal">0%</b></div>
+        <input type="range" id="hcRange" class="hc-range" min="0" max="100" step="5" value="0">
+        <div class="hc-scale"><span>不放水</span><span>半放水</span><span>最大</span></div>
+        <p class="fnote" id="hcDesc">不放水：AI 按所选难度全力应战。</p>
+        <label>讲解深度 <select id="selDepth"></select></label>
+        <label>引擎 <select id="selEngine">
+          <option value="auto">自动（优先 KataGo）</option>
+          <option value="katago">KataGo（最强）</option>
+          <option value="builtin">内置 AlphaZero</option>
+        </select></label>
+        <button id="btnAnalyze" class="btn wide">重新讲解</button>
+      </div>
+      <div class="fgroup">
+        <span class="gtitle">显示</span>
+        <label class="chk"><input type="checkbox" id="chkHeat" checked> 标出候选胜率</label>
+        <label class="chk"><input type="checkbox" id="chkAuto" checked> 自动讲解</label>
+        <label class="chk"><input type="checkbox" id="chkOwn"> 显示领地</label>
+        <label class="chk" title="棋块旁显示气数（≤2 气标红/橙），禁入点标 ✕"><input type="checkbox" id="chkAid"> 少儿辅助（气数 / 禁入点）</label>
+      </div>
+      <div class="fgroup">
+        <span class="gtitle">操作</span>
+        <div class="fbtns">
+          <button id="btnUndo" class="btn">悔一步</button>
+          <button id="btnPass" class="btn">停一手</button>
+          <button id="btnResign" class="btn">认输</button>
+        </div>
+      </div>
+      <div class="fgroup fstate"><span class="gtitle">当前状态</span><div id="miniState">—</div></div>
+    </aside>
+  </main>
+
+  <!-- ===================== 少儿训练视图（6 级 14 课 · 互动题 · 星级进度） ===================== -->
+  <section class="kids-view" id="kidsView" hidden>
+    <div class="kids-grid">
+      <!-- 左：我的棋力 + 课程路线 -->
+      <aside class="panel kids-side">
+        <div class="kids-profile">
+          <div class="kp-top">
+            <span class="kp-lbl">我的棋力</span>
+            <span class="kp-stars"><b id="kidStars">0</b> ⭐</span>
+          </div>
+          <div class="kp-title" id="kidTitle">启蒙 · 小萌新</div>
+          <div class="kp-sub">已过关 <b id="kidPassed">0</b>/<b id="kidTotalItems">0</b> 题 · 课程 <b id="kidDoneLessons">0</b>/<b id="kidTotalLessons">0</b></div>
+          <div class="kp-bar"><i id="kidPassBar"></i></div>
+        </div>
+        <div class="kids-levels" id="kidLevels"></div>
+      </aside>
+
+      <!-- 中：互动棋盘 + 选项 + 反馈 + 操作 -->
+      <section class="panel kids-board-panel">
+        <div class="kids-board-top">
+          <span class="kids-type" id="kidTypeBadge">—</span>
+          <b id="kidLessonName">—</b>
+          <span class="kids-dots" id="kidDots"></span>
+        </div>
+        <div class="board-host kids-board-host"><svg id="kidsBoard" class="board-svg" viewBox="0 0 620 620"></svg></div>
+        <div class="kids-options" id="kidOptions"></div>
+        <div class="kids-feedback" id="kidFeedback">从左边选一节课，就可以开始闯关啦！</div>
+        <div class="kids-actions">
+          <button class="btn kid-btn" id="kidHint" type="button" disabled>💡 提示</button>
+          <button class="btn kid-btn" id="kidReveal" type="button" disabled>👀 看答案</button>
+          <button class="btn btn-primary kid-btn" id="kidNext" type="button" disabled>下一题 →</button>
+          <button class="btn kid-btn" id="kidBack" type="button" hidden>← 返回课程</button>
+        </div>
+      </section>
+
+      <!-- 右：当前题目说明 + 本课要点 + 成就 -->
+      <aside class="panel kids-info-panel">
+        <div class="kids-cur">
+          <div class="kids-cur-head"><span id="kidCurBadge">题目</span><b id="kidCurTitle">—</b></div>
+          <p class="kids-instruction" id="kidInstruction">在左边选一节课，就可以开始闯关啦。</p>
+          <p class="kids-goal" id="kidGoal"></p>
+          <div class="kids-star-rule" id="kidStarsLive"></div>
+        </div>
+        <h3 class="kids-cards-title">📖 本课要点</h3>
+        <div class="kids-cards" id="kidCards"><p class="empty">选课后显示本课知识卡。</p></div>
+        <details class="kids-ach-box" id="kidAchBox">
+          <summary>🏅 我的成就</summary>
+          <div class="kids-ach" id="kidAch"></div>
+        </details>
+      </aside>
+    </div>
+  </section>
+</div>
+<script src="board.js?v=__STAMP__"></script>
+<script src="kids.js?v=__STAMP__"></script>
+<script src="app.js?v=__STAMP__"></script>
+</body>
+</html>
