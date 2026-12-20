@@ -376,3 +376,10 @@ body.tab-pro .kids-cur, body.tab-kids .kids-cur { background: #fffdf7; }
 #gpuStatus.ok { color: #15803d; }
 #gpuStatus.err { color: #b91c1c; }
 #gpuStatus.busy { color: #1d4ed8; }
+
+/* 引擎档位说明（网页内明文告知 CPU-KataGo / 云端 GPU 强度差异） */
+.eng-tier { border-left: 3px solid #2563eb; background: #eff6ff; color: #1e3a8a;
+  padding: 5px 7px; border-radius: 4px; line-height: 1.55; margin: 4px 0 6px; }
+.eng-tier.gpu { border-left-color: #15803d; background: #ecfdf5; color: #14532d; }
+.eng-tier.bad { border-left-color: #d97706; background: #fffbeb; color: #78350f; }
+.eng-warn { color: #b45309; }

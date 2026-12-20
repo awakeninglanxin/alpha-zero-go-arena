@@ -198,6 +198,7 @@
     $("hcVal").textContent = hc + "%";
     hcPreview(hc);
     $("selEngine").value = ei.mode || "auto";
+    renderEngineTier(ei);
     $("subtitle").textContent = S.size + " 路 · 中国数子 贴目 " + S.komi +
       (S.stonesHandicap ? " ｜ 让 " + S.stonesHandicap + " 子（AI 执白先下）" : "") +
       " ｜ 我执" + (S.human === "B" ? "黑（先手）" : "白（后手 · AI 先下）") + " ｜ " + S.difficultyName +
@@ -218,6 +219,25 @@
       "引擎 <b>" + (ei.engine === "katago" ? "KataGo" : "内置 AlphaZero") + "</b>" +
       (S.lastInfo ? "<br><span class=\"hc-hit\">" + S.lastInfo + "</span>" : "");
     draw();
+  }
+
+  function renderEngineTier(ei) {
+    var el = $("engineTier");
+    if (!el) return;
+    if (ei.engine === "katago" && ei.remote) {
+      el.className = "fnote eng-tier gpu";
+      el.innerHTML = "☁ 当前引擎：<b>AutoDL 云端 GPU</b> · KataGo CUDA + <b>b28 大网</b>（最强档）。";
+    } else if (ei.engine === "katago") {
+      el.className = "fnote eng-tier";
+      el.innerHTML = "💻 当前引擎：<b>CPU-KataGo</b>（Eigen + b6c64 小网，6-block，约 2.2MB）——强于内置引擎，" +
+        "但弱于 AutoDL 4090 上的 b28 大网。要 T4/4090 级强度：在 AutoDL 开机实例，" +
+        "把 SSH 主机 / 端口 / 账号 / 密码填入下方「☁ 云端 GPU」并保存。" +
+        (ei.remoteError ? "<br><span class=\"eng-warn\">云端当前未连接，已自动回落 CPU-KataGo。</span>" : "");
+    } else {
+      el.className = "fnote eng-tier bad";
+      el.innerHTML = "⚠ 当前引擎：<b>内置 AlphaZero</b>（教学级启发式兜底），强度低于 KataGo；" +
+        "请在「引擎」选「自动（优先 KataGo）」。";
+    }
   }
 
   var KIND = { winrate: "胜率", score: "目差", search: "搜索", capture: "提子",
@@ -316,10 +336,10 @@
         "</b> 次，当前难度 AI 实际 <b>" + A.mentorInfo.oppVisits + "</b> 次（导师是它的 <b>×" +
         A.mentorInfo.ratio + "</b>，严格更深）；" + A.mentorInfo.rule + "<br>" : "") +
       "<b>为何多个点胜率完全相同</b>：开局镜像/对称点在数学上等价，6-block 小网络 + 有限访问数会给它们完全相同的评估值，表中已标「对称等价」，不是数值错误； |Δ|&lt;1pt 标「≈」是低算力噪声。落子后区分度会明显增大。<br>" +
+      "<b>引擎档位（从强到弱）</b>：① <b>AutoDL 云端 GPU</b> = KataGo CUDA + b28 大网（最强；需在 AutoDL 开机实例，并在右侧「☁ 云端 GPU」填 SSH 主机/端口/账号/密码）；② <b>本机 / 在线版 CPU</b> = KataGo Eigen + b6c64 小网（6-block，约 2.2MB；强于内置引擎，但弱于 4090 上的 b28 大网）；③ <b>内置 AlphaZero</b> = 教学级启发式兜底。<br>" +
       (A.engine === "katago"
         ? "<b>精度</b>：KataGo 神经网络 + MCTS 给出的真实评估（" +
-          (A.label || "KataGo") + " · " + (A.detail || "") +
-          "；可在右侧「☁ 云端 GPU」填 AutoDL SSH 账号密码接入 4090 CUDA 大网）。"
+          (A.label || "KataGo") + " · " + (A.detail || "") + "）。"
         : "<b>精度</b>：内置启发式价值 + PUCT 模拟，属可解释的教学估计，<b>不等于 KataGo 的职业级判断</b>；切到 KataGo 引擎（或右侧接入云端 GPU）可得更强评估。") +
       (A.error ? "<br><b>提示</b>：" + A.error : "");
   }

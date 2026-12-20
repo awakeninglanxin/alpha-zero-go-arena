@@ -125,10 +125,12 @@
           <option value="katago">KataGo（最强）</option>
           <option value="builtin">内置 AlphaZero</option>
         </select></label>
+        <p class="fnote eng-tier" id="engineTier">—</p>
         <button id="btnAnalyze" class="btn wide">重新讲解</button>
       </div>
       <div class="fgroup" id="gpuGroup">
         <span class="gtitle">☁ 云端 GPU（SSH · KataGo）</span>
+        <p class="fnote" id="gpuWhy">说明：不连云端时，本机 / 在线版使用 <b>CPU-KataGo</b>（Eigen + b6c64 小网，6-block，约 2.2MB）——<b>强于内置引擎，但弱于 AutoDL 4090 上的 b28 大网</b>。想要 T4/4090 级强度：请在 AutoDL 开机实例，复制 SSH 主机与端口填入下方并保存。连接失败会自动回落 CPU-KataGo，不影响对局。</p>
         <label class="chk" title="启用后优先用远端 GPU 上的 KataGo CUDA 引擎；连接失败自动回落本机 KataGo / 内置引擎"><input type="checkbox" id="chkGpuOn"> 启用云端 GPU 引擎</label>
         <label>主机 <input id="gpuHost" type="text" placeholder="connect.xxx.seetacloud.com" autocomplete="off" spellcheck="false"></label>
         <label>端口 <input id="gpuPort" type="number" min="1" max="65535" placeholder="26152"></label>

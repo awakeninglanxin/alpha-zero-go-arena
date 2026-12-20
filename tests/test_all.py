@@ -838,6 +838,13 @@ def test_remote_gpu():
            f"{rd} | {k} | {cf} | {m}")
         ok("ssh config 默认不随 git 入库（.gitignore 覆盖 data/gpu_ssh.json）",
            "data/gpu_ssh.json" in open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read())
+        _html = open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8").read()
+        _js = open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()
+        ok("网页内明文说明引擎档位（CPU KataGo b6c64 < AutoDL 4090 b28）与 SSH 升级路径",
+           'id="engineTier"' in _html and 'id="gpuWhy"' in _html
+           and "renderEngineTier" in _js and "b6c64" in _js and "b28" in _js
+           and "弱于" in _js and "T4/4090" in _js,
+           f"engineTier={'engineTier' in _html} gpuWhy={'gpuWhy' in _html} renderEngineTier={'renderEngineTier' in _js}")
 
         # 8B.2 云端 GPU 关机 / SSH 断开 → 立即自动切换本机 KataGo（CPU），本机不可用再回落内置引擎
         class _FakeCh:
@@ -891,6 +898,13 @@ def test_remote_gpu():
             ok("云端断开且本机 KataGo 不可用 → 回落内置引擎（不抛异常）",
                eng2 is ar2.builtin and "内置引擎" in ar2.katago_reason and not ar2.katago_remote,
                ar2.katago_reason)
+            # 蓝馨版不得弱于原版 KataGo：默认 auto 必须优先 KataGo，内置只是最后兜底
+            ar3 = APP.Arena.__new__(APP.Arena)
+            ar3.engine_mode = "auto"; ar3.builtin = object(); ar3.katago = _LocalKat()
+            ar3.katago_remote = False; ar3.katago_reason = "已就绪"
+            ok("默认 auto 优先 KataGo（绝不默认退回内置引擎）",
+               ar3.active_engine() is ar3.katago,
+               f"engine_mode={ar3.engine_mode} eng={type(ar3.active_engine()).__name__}")
         finally:
             APP.KataGoBridge = orig_kb
             APP.REMOTE_GPU.update(ok=False, bridge=None, error="")
