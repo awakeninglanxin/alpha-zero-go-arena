@@ -227,11 +227,18 @@
     if (ei.engine === "katago" && ei.remote) {
       el.className = "fnote eng-tier gpu";
       el.innerHTML = "☁ 当前引擎：<b>AutoDL 云端 GPU</b> · KataGo CUDA + <b>b28 大网</b>（最强档）。";
+    } else if (ei.engine === "katago" && ei.gpu && ei.gpu.katagoGpu) {
+      el.className = "fnote eng-tier gpu";
+      el.innerHTML = "⚡ 当前引擎：<b>本机 NVIDIA GPU</b>（" + ((ei.gpu && ei.gpu.name) || "本机显卡") +
+        "）· KataGo CUDA（third_party/katago_gpu）——免费本地 GPU，已自动启用 GPU 搜索倍率；不输 AutoDL 云端。" +
+        (ei.remoteError ? "<br><span class=\"eng-warn\">云端当前未连接，已自动回落本机 GPU KataGo。</span>" : "");
     } else if (ei.engine === "katago") {
       el.className = "fnote eng-tier";
       el.innerHTML = "💻 当前引擎：<b>CPU-KataGo</b>（Eigen + b6c64 小网，6-block，约 2.2MB）——强于内置引擎，" +
         "但弱于 AutoDL 4090 上的 b28 大网。要 T4/4090 级强度：在 AutoDL 开机实例，" +
-        "把 SSH 主机 / 端口 / 账号 / 密码填入下方「☁ 云端 GPU」并保存。" +
+        "把 SSH 主机 / 端口 / 账号 / 密码填入下方「☁ 云端 GPU」并保存；" +
+        "<b>若这台电脑自己就有 NVIDIA 显卡</b>，装 CUDA 版 KataGo 到 <code>third_party/katago_gpu/</code> " +
+        "即可免费本地用 GPU（见 docs/新手教程_给别人开通云端GPU.md 第 9 节）。" +
         (ei.remoteError ? "<br><span class=\"eng-warn\">云端当前未连接，已自动回落 CPU-KataGo。</span>" : "");
     } else {
       el.className = "fnote eng-tier bad";

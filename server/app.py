@@ -288,8 +288,11 @@ class Arena:
             if k.available():
                 self.katago = k
                 self.katago_remote = False
+                _fb = getattr(k, "gpu_fallback_reason", "")
                 if self.remote_error:
                     self.katago_reason = f"云端不可用已回落本机 KataGo（{self.remote_error}）"
+                elif _fb:
+                    self.katago_reason = f"已就绪（本机 CPU；GPU 版启动失败已回落：{_fb}）"
                 else:
                     self.katago_reason = "已就绪（本机）"
             else:

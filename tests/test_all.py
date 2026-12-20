@@ -795,6 +795,10 @@ def test_schedule_and_gpu():
        and (gi["available"] or gi["backend"] == "cpu"), str(gi))
     k = KataGoBridge()
     ok("KataGo 桥接带 GPU 后端标记（默认 CPU 与旧版一致）", hasattr(k, "gpu_backend"))
+    ok("KataGo 版本号来自实际二进制（不再写死）+ 记录 GPU 版启动失败回落原因",
+       k.version.startswith("KataGo v") and "Eigen(CPU/AVX2)" in k.version
+       and getattr(k, "gpu_fallback_reason", None) == "",
+       k.version)
     k.close()
 
 
@@ -845,6 +849,10 @@ def test_remote_gpu():
            and "renderEngineTier" in _js and "b6c64" in _js and "b28" in _js
            and "弱于" in _js and "T4/4090" in _js,
            f"engineTier={'engineTier' in _html} gpuWhy={'gpuWhy' in _html} renderEngineTier={'renderEngineTier' in _js}")
+        ok("网页内说明「本机有 NVIDIA 显卡」路线（本机 GPU 档位提示 + 教程第 9 节入口）",
+           "第 9 节" in _html and "katago_gpu" in _html and "本机 NVIDIA GPU" in _js
+           and "katagoGpu" in _js and "第 9 节" in _js,
+           f"html9={'第 9 节' in _html} jsLocalGpu={'本机 NVIDIA GPU' in _js}")
 
         # 8B.2 云端 GPU 关机 / SSH 断开 → 立即自动切换本机 KataGo（CPU），本机不可用再回落内置引擎
         class _FakeCh:

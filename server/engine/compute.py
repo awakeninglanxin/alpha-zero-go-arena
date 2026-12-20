@@ -45,7 +45,8 @@ def detect_gpu(refresh=False):
     except Exception:
         pass
     base = _base()
-    gexe = os.environ.get("KATAGO_GPU_EXE") or os.path.join(base, "katago_gpu", "katago.exe")
+    gexe = os.environ.get("KATAGO_GPU_EXE") or os.path.join(
+        base, "katago_gpu", "katago.exe" if os.name == "nt" else "katago")
     if os.path.isfile(gexe):
         info["katago_gpu_exe"] = gexe
         if not info["available"]:

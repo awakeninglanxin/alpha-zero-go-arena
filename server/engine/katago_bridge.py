@@ -41,18 +41,22 @@ class KataGoBridge:
         self.winrates_as = "SIDETOMOVE"
         self.version = ""
         self.gpu_backend = False
+        self.gpu_fallback_reason = ""
+        cpu_exe, cpu_model = self.exe, self.model
 
         # GPU 自动切换：有 NVIDIA GPU 且本机放了 CUDA 版 KataGo（third_party/katago_gpu/katago.exe
         # 或环境变量 KATAGO_GPU_EXE）时，用 GPU 版可执行文件与（若存在）更强的 GPU 网络；
-        # 否则沿用 Eigen CPU 版，行为与旧版完全一致。
+        # 否则沿用 Eigen CPU 版。GPU 版启动失败（如缺 CUDA/cuDNN DLL）自动回退 Eigen CPU 再试，
+        # 不会直接掉到内置引擎。
         if gpu is None:
             try:
                 from .compute import detect_gpu
                 gpu = detect_gpu()
             except Exception:
                 gpu = {"available": False}
+        _gname = "katago.exe" if os.name == "nt" else "katago"
         gexe = (gpu or {}).get("katago_gpu_exe") or os.environ.get("KATAGO_GPU_EXE") \
-            or os.path.join(self.base, "katago_gpu", "katago.exe")
+            or os.path.join(self.base, "katago_gpu", _gname)
         if (gpu or {}).get("available") and os.path.isfile(gexe):
             self.exe = gexe
             gmodel = os.path.join(self.base, "net_gpu.txt.gz")
@@ -60,39 +64,76 @@ class KataGoBridge:
                 self.model = gmodel
             self.gpu_backend = True
 
-        for p in (self.exe, self.cfg, self.model):
-            if not os.path.isfile(p):
-                self.reason = f"缺少文件：{p}"
-                return
+        if not os.path.isfile(self.cfg):
+            self.reason = f"缺少文件：{self.cfg}"
+            return
         self._read_cfg()
+        if os.name != "nt":
+            try:
+                os.makedirs(os.path.join(self.base, "analysis_logs"), exist_ok=True)
+            except Exception:
+                pass
+
+        attempts = []
+        if self.gpu_backend:
+            attempts.append((self.exe, self.model, True))
+        attempts.append((cpu_exe, cpu_model, False))
+        last_err = ""
+        for exe, model, is_gpu in attempts:
+            if not os.path.isfile(exe):
+                last_err = f"缺少文件：{exe}"
+                continue
+            if not os.path.isfile(model):
+                last_err = f"缺少文件：{model}"
+                continue
+            try:
+                if os.name != "nt":
+                    try:
+                        import stat as _stat
+                        _m = os.stat(exe).st_mode
+                        if not (_m & _stat.S_IXUSR):
+                            os.chmod(exe, _m | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
+                    except Exception:
+                        pass
+                log = open(os.path.join(self.base, "katago_stderr.log"), "a",
+                           encoding="utf-8", errors="replace")
+                try:
+                    proc = subprocess.Popen(
+                        [exe, "analysis", "-config", self.cfg, "-model", model],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=log, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                        cwd=self.base,
+                    )
+                except Exception:
+                    log.close()
+                    raise
+                self.exe, self.model, self.gpu_backend = exe, model, is_gpu
+                self.proc = proc
+                self.ok = True
+                base_ver = self._probe_version(exe)
+                self.version = base_ver + (" · CUDA(GPU)" if is_gpu else " · Eigen(CPU/AVX2)")
+                t = threading.Thread(target=self._reader, daemon=True)
+                t.start()
+                return
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                if is_gpu:
+                    self.gpu_fallback_reason = last_err
+        self.reason = f"启动失败：{last_err}"
+
+    def _probe_version(self, exe):
+        """向 KataGo 可执行文件查询真实版本（version 子命令）；失败退回旧标记。"""
         try:
-            # 云端/类 Unix：上传解压可能丢失可执行位；日志目录可能不存在 → 启动前自动补齐
-            if os.name != "nt":
-                try:
-                    import stat as _stat
-                    _m = os.stat(self.exe).st_mode
-                    if not (_m & _stat.S_IXUSR):
-                        os.chmod(self.exe, _m | _stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH)
-                except Exception:
-                    pass
-                try:
-                    os.makedirs(os.path.join(self.base, "analysis_logs"), exist_ok=True)
-                except Exception:
-                    pass
-            self.proc = subprocess.Popen(
-                [self.exe, "analysis", "-config", self.cfg, "-model", self.model],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=open(os.path.join(self.base, "katago_stderr.log"), "a",
-                            encoding="utf-8", errors="replace"),
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                cwd=self.base,
-            )
-            self.ok = True
-            t = threading.Thread(target=self._reader, daemon=True)
-            t.start()
-            self.version = "KataGo v1.18.1 · " + ("CUDA(GPU)" if self.gpu_backend else "Eigen(CPU/AVX2)")
-        except Exception as e:
-            self.reason = f"启动失败：{type(e).__name__}: {e}"
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            r = subprocess.run([exe, "version"], capture_output=True, text=True, timeout=5,
+                               encoding="utf-8", errors="replace", **kw)
+            lines = (r.stdout or "").strip().splitlines()
+            parts = lines[0].split() if lines else []
+            if r.returncode == 0 and len(parts) >= 2 and parts[0] == "KataGo":
+                return parts[0] + " " + parts[1]
+        except Exception:
+            pass
+        return "KataGo v1.18.1"
 
     def _read_cfg(self):
         try:
